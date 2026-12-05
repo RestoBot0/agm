@@ -33,6 +33,7 @@ import os
 import struct
 import subprocess
 import sys
+import warnings
 import zlib
 from pathlib import Path
 from typing import Dict, Tuple, Union
@@ -43,12 +44,26 @@ from PIL import Image
 _DIR = Path(__file__).resolve().parent
 _LIB_PATH = _DIR / "libagm.so"
 _C_PATH = _DIR / "agm_codec.c"
+_H_PATH = _DIR / "agm_codec.h"
 
-if not _LIB_PATH.exists() and _C_PATH.exists():
-    subprocess.check_call([
-        "gcc", "-O3", "-march=native", "-shared", "-fPIC",
-        str(_C_PATH), "-lm", "-o", str(_LIB_PATH)
-    ])
+MAX_DECODE_PIXELS = 100_000_000
+
+
+def _needs_build() -> bool:
+    if not _LIB_PATH.exists():
+        return True
+    lib_mtime = _LIB_PATH.stat().st_mtime
+    return any(p.exists() and p.stat().st_mtime > lib_mtime for p in (_C_PATH, _H_PATH))
+
+
+if _needs_build() and _C_PATH.exists():
+    if (_DIR / "Makefile").exists():
+        subprocess.check_call(["make", "-s", "-C", str(_DIR)])
+    else:
+        subprocess.check_call([
+            os.environ.get("CC", "cc"), "-O3", "-std=c99", "-shared", "-fPIC",
+            str(_C_PATH), "-lm", "-o", str(_LIB_PATH),
+        ])
 
 if not _LIB_PATH.exists():
     raise RuntimeError(f"Shared library not found at {_LIB_PATH}")
@@ -99,31 +114,45 @@ _lib.agm_lattice_png_scanlines.restype = None
 
 
 def _prepare_array(img: np.ndarray) -> Tuple[np.ndarray, int, int, int]:
-    arr = np.ascontiguousarray(img, dtype=np.uint8)
+    arr = np.asarray(img)
+    if arr.dtype != np.uint8:
+        raise ValueError("AGM V1 accepts uint8 samples only; convert explicitly before encoding")
     if arr.ndim == 2:
         h, w = arr.shape
         ch = 1
     elif arr.ndim == 3:
         h, w, ch = arr.shape
         if ch == 4:
+            # V1 has no alpha channel; RGBA drops alpha (use versions/v2/agm-l to preserve it).
             arr = np.ascontiguousarray(arr[:, :, :3])
             ch = 3
         elif ch == 1:
             arr = np.ascontiguousarray(arr[:, :, 0])
+        elif ch != 3:
+            raise ValueError(f"Unsupported channel count: {ch} (expected 1, 3, or 4)")
     else:
         raise ValueError(f"Unsupported image shape: {arr.shape}")
-    return arr, w, h, ch
+    if not (1 <= w <= 65535 and 1 <= h <= 65535):
+        raise ValueError("AGM V1 dimensions must be between 1 and 65,535 pixels per side")
+    return np.ascontiguousarray(arr), int(w), int(h), int(ch)
 
 
 def get_info(agm_bytes: bytes) -> Dict[str, Union[int, str]]:
-    """Parses the 9-byte (`AGML`) or 11-byte (`AGMP`) native `.agm` header."""
-    if len(agm_bytes) < 9 or agm_bytes[:3] != b"AGM":
+    """Parses and validates the 9-byte (`AGML`) or 11-byte (`AGMP`) native `.agm` header."""
+    raw = bytes(agm_bytes)
+    if len(raw) < 9 or raw[:3] != b"AGM":
         raise ValueError("Not a valid .agm file (missing AGM magic header)")
-    magic = agm_bytes[:4].decode("ascii", errors="replace")
-    w = (agm_bytes[4] << 8) | agm_bytes[5]
-    h = (agm_bytes[6] << 8) | agm_bytes[7]
-    ch = agm_bytes[8]
+    magic = raw[:4].decode("ascii", errors="replace")
+    w = (raw[4] << 8) | raw[5]
+    h = (raw[6] << 8) | raw[7]
+    ch = raw[8]
+    if magic not in ("AGML", "AGMP"):
+        raise ValueError(f"Unknown AGM magic: {magic}")
+    if w < 1 or h < 1 or ch not in (1, 3):
+        raise ValueError(f"Invalid AGM header dimensions/channels: {w}x{h}x{ch}")
     if magic == "AGML":
+        if len(raw) < 13:
+            raise ValueError("Truncated AGML stream (missing range-coder payload)")
         return {
             "magic": "AGML",
             "mode": "lossless",
@@ -133,50 +162,49 @@ def get_info(agm_bytes: bytes) -> Dict[str, Union[int, str]]:
             "quality": 100,
             "header_bytes": 9,
         }
-    elif magic == "AGMP":
-        if len(agm_bytes) < 11:
-            raise ValueError("Truncated AGMP header")
-        return {
-            "magic": "AGMP",
-            "mode": "lossy",
-            "width": w,
-            "height": h,
-            "channels": ch,
-            "quality": int(agm_bytes[9]),
-            "sub_chroma": int(agm_bytes[10]),
-            "header_bytes": 11,
-        }
-    else:
-        raise ValueError(f"Unknown AGM magic: {magic}")
+    if len(raw) < 15:
+        raise ValueError("Truncated AGMP header or range-coder payload")
+    quality = int(raw[9])
+    sub_chroma = int(raw[10])
+    if not (1 <= quality <= 99) or sub_chroma not in (0, 1):
+        raise ValueError(f"Invalid AGMP quality/subsampling: q={quality}, sub_chroma={sub_chroma}")
+    return {
+        "magic": "AGMP",
+        "mode": "lossy",
+        "width": w,
+        "height": h,
+        "channels": ch,
+        "quality": quality,
+        "sub_chroma": sub_chroma,
+        "header_bytes": 11,
+    }
+
+
+def _encode_with_growth(c_fn, arr: np.ndarray, w: int, h: int, ch: int, *extra: int) -> bytes:
+    raw_bytes = w * h * ch
+    for mult in (2, 16):
+        cap = raw_bytes * mult + 65536
+        out = np.empty(cap, dtype=np.uint8)
+        sz = c_fn(
+            arr.ctypes.data_as(ctypes.c_void_p), w, h, ch, *extra,
+            out.ctypes.data_as(ctypes.c_void_p), cap,
+        )
+        if sz:
+            return out[:sz].tobytes()
+    raise RuntimeError(f"{getattr(c_fn, '__name__', 'AGM encode')} failed")
 
 
 def encode_lossless(img: np.ndarray) -> bytes:
     """Encodes an image into a bit-exact lossless `AGML` (.agm) bitstream."""
     arr, w, h, ch = _prepare_array(img)
-    cap = w * h * ch * 2 + 65536
-    out = np.empty(cap, dtype=np.uint8)
-    sz = _lib.agm_encode_lossless(
-        arr.ctypes.data_as(ctypes.c_void_p), w, h, ch,
-        out.ctypes.data_as(ctypes.c_void_p), cap,
-    )
-    if sz == 0:
-        raise RuntimeError("agm_encode_lossless failed")
-    return out[:sz].tobytes()
+    return _encode_with_growth(_lib.agm_encode_lossless, arr, w, h, ch)
 
 
 def encode_lossy(img: np.ndarray, quality: int = 85) -> bytes:
     """Encodes an image into a perceptual wavelet `AGMP` (.agm) bitstream (quality 1..99)."""
     arr, w, h, ch = _prepare_array(img)
     q = max(1, min(99, int(quality)))
-    cap = w * h * ch * 2 + 65536
-    out = np.empty(cap, dtype=np.uint8)
-    sz = _lib.agm_encode_lossy(
-        arr.ctypes.data_as(ctypes.c_void_p), w, h, ch, q,
-        out.ctypes.data_as(ctypes.c_void_p), cap,
-    )
-    if sz == 0:
-        raise RuntimeError("agm_encode_lossy failed")
-    return out[:sz].tobytes()
+    return _encode_with_growth(_lib.agm_encode_lossy, arr, w, h, ch, q)
 
 
 def encode(img: np.ndarray, quality: int = 100) -> bytes:
@@ -195,7 +223,9 @@ def decode(data: bytes) -> np.ndarray:
     if data[:8] == b"\x89PNG\r\n\x1a\n" or data[:4] == b"RIFF" or data[:2] == b"\xff\xd8":
         return np.array(Image.open(io.BytesIO(data)))
     info = get_info(data)
-    w, h, ch = info["width"], info["height"], info["channels"]
+    w, h, ch = int(info["width"]), int(info["height"]), int(info["channels"])
+    if w * h > MAX_DECODE_PIXELS:
+        raise ValueError(f"Image exceeds the Python decoder limit of {MAX_DECODE_PIXELS:,} pixels")
     shape = (h, w) if ch == 1 else (h, w, ch)
     out = np.empty(shape, dtype=np.uint8)
     buf = np.frombuffer(data, dtype=np.uint8)
@@ -206,7 +236,9 @@ def decode(data: bytes) -> np.ndarray:
         ctypes.byref(cw), ctypes.byref(ch_out), ctypes.byref(cch),
     )
     if rc != 0:
-        raise RuntimeError(f"agm_decode failed with status {rc}")
+        raise RuntimeError(f"agm_decode failed with status {rc} (invalid or truncated stream)")
+    if (cw.value, ch_out.value, cch.value) != (w, h, ch):
+        raise RuntimeError("agm_decode returned inconsistent image dimensions")
     return out
 
 
@@ -218,6 +250,12 @@ def encode_file(input_path: Union[str, Path], output_path: Union[str, Path], qua
     """Reads an image file (PNG/JPG/WebP) and writes a Native `.agm` file."""
     im = Image.open(input_path)
     if im.mode not in ("RGB", "L"):
+        if "A" in im.getbands() or "transparency" in im.info:
+            warnings.warn(
+                "AGM V1 does not store alpha; transparency is dropped. "
+                "Use versions/v2/agm-l (AGM-L V2) for lossless RGBA.",
+                UserWarning, stacklevel=2,
+            )
         im = im.convert("RGB")
     arr = np.array(im, dtype=np.uint8)
     agm_bytes = encode(arr, quality=quality)
@@ -358,8 +396,10 @@ def _main():
 
     args = parser.parse_args()
     if args.cmd == "encode":
+        if not (1 <= args.quality <= 100):
+            parser.error("--quality must be in 1..100 (100 = AGM-L lossless, 1..99 = AGM-P lossy)")
         sz = encode_file(args.input, args.output, quality=args.quality)
-        mode_str = "AGM-L (Bit-Exact Lossless)" if args.quality >= 100 else f"AGM-P (Lossy Wavelet q={args.quality})"
+        mode_str = "AGM-L (Bit-Exact Lossless)" if args.quality == 100 else f"AGM-P (Lossy Wavelet q={args.quality})"
         print(f"Encoded {args.input} -> {args.output} [{mode_str}]: {sz:,} bytes")
     elif args.cmd == "decode":
         arr = decode_file(args.input, args.output)

@@ -7,15 +7,23 @@ AGM V1 is the first release of the AGM image codec. It has two encoding modes pr
 
 Both modes produce AGM bitstreams with the `.agm` extension. The stream header identifies the mode: `AGML` for AGM-L and `AGMP` for AGM-P.
 
+> **Looking for V2?** Lossless **AGM-L V2** (AGM-L2, implementation 2.3ex) lives in
+> [`versions/v2/agm-l/`](../v2/agm-l/) and adds RGBA support, tile-level CRC-32
+> verification, and RefTile/zlib engines. **AGM-P V2** (AGM-P2) lives in
+> [`versions/v2/agm-p/`](../v2/agm-p/). See [`benchmarks/RESULTS_V2_VS_V1.md`](../../benchmarks/RESULTS_V2_VS_V1.md)
+> for the measured V2 vs V1 comparison. V1 streams remain fully decodable here and
+> in AGM-P2 (`AGMP` passthrough).
+
 ## Files
 
-Keep the three V1 source files together in `VERSIONS/V1/`:
+Keep the V1 source files together in `versions/v1/`:
 
-- `agm_codec.c` — C implementation of both AGM-L and AGM-P.
-- `agm_codec.h` — C API declarations for both modes.
+- `agm_codec.c`, `agm_codec.h` — unified C implementation of both AGM-L and AGM-P.
 - `agm_codec.py` — Python command-line interface and SDK.
-
-AGM-L and AGM-P do not have separate V1 C implementations: they share `agm_codec.c` and `agm_codec.h`.
+- `Makefile` — portable `-O3 -std=c99 -Wall -Wextra -Werror` build (`libagm.so`).
+- `agm-p/` — standalone AGM-P V1 SDK (`agm_p.py`, `libagm_p.so`) for callers that
+  only need lossy `AGMP` streams plus PNG scanline preconditioners. Its `AGMP`
+  output is verified byte-identical to the unified encoder's lossy mode.
 
 ## Requirements and setup
 
@@ -23,10 +31,12 @@ On Debian, Ubuntu, or Chromebook Linux, install the compiler and Python dependen
 
 ```sh
 sudo apt update
-sudo apt install -y gcc python3 python3-numpy python3-pil
+sudo apt install -y build-essential python3 python3-numpy python3-pil
 ```
 
-Open a terminal in `VERSIONS/V1/`. The Python interface compiles the C implementation automatically the first time it is used. GCC must therefore be installed, and the C source must remain beside the Python file.
+From `versions/v1/`, run `make` (or let `agm_codec.py` build automatically on first
+import via `make` when `libagm.so` is missing or older than the C sources).
+`NATIVE=1` opts into `-march=native`; the default build is portable.
 
 ## Command-line examples
 
@@ -92,9 +102,18 @@ Pass `100` for AGM-L or `1`–`99` for AGM-P. The function returns the encoded b
 
 ## Input and transparency
 
-The codec handles 8-bit grayscale and RGB samples. The Python interface reads common Pillow-supported formats such as PNG, JPEG, and WebP. Images in other modes are converted to RGB before encoding. If a four-channel NumPy array is supplied, the current wrapper drops its fourth channel.
+The codec handles 8-bit `uint8` grayscale and RGB samples (other NumPy dtypes are
+rejected rather than silently truncated). The Python interface reads common
+Pillow-supported formats such as PNG, JPEG, and WebP. Images in other modes are
+converted to RGB before encoding. If a four-channel NumPy array is supplied, the
+wrapper drops its fourth channel; `encode_file` emits a `UserWarning` when an
+input file has alpha/transparency.
 
-**V1 does not preserve transparency.** If alpha matters, store it separately. AGM-L guarantees exact reconstruction of the supported pixel samples passed to the codec; it does not reproduce the original file bytes, metadata, or color profile.
+**V1 does not preserve transparency.** Use **AGM-L V2** (`versions/v2/agm-l`) for
+bit-exact RGBA (including hidden RGB under `alpha=0`) or **AGM-P2**
+(`versions/v2/agm-p`, quality 1..99) for lossy RGB with exact alpha. AGM-L
+guarantees exact reconstruction of the supported pixel samples passed to the
+codec; it does not reproduce the original file bytes, metadata, or color profile.
 
 ## Important notes
 

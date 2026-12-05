@@ -1,0 +1,42 @@
+#!/bin/sh
+# One-shot build + smoke verification for all components in the repository.
+# Adapted from AGMCONTEXT's VERIFY_ALL.sh to the versions/v1, versions/v2, agm-t layout.
+# Usage: PYTHON=/path/to/python3 sh scripts/verify_all.sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+PYTHON=${PYTHON:-python3}
+
+echo "== AGM V1 (AGM-L + unified AGM-P) =="
+( cd "$ROOT/versions/v1" && make -s && "$PYTHON" -c "
+import agm_codec, numpy as np
+a = (np.random.RandomState(0).rand(48, 48, 3) * 255).astype('uint8')
+assert np.array_equal(a, agm_codec.decode(agm_codec.encode(a, 100)))
+b = agm_codec.decode(agm_codec.encode(a, 85))
+assert b.shape == a.shape
+print('  V1 lossless exact + lossy RGB ok')
+" )
+
+echo "== AGM-L V2 (implementation 2.3ex) =="
+( cd "$ROOT/versions/v2/agm-l" && make -s && "$PYTHON" -m unittest discover -s tests )
+
+echo "== AGM-P2 =="
+( cd "$ROOT/versions/v2/agm-p" && make -s && "$PYTHON" -c "
+import agm_codec, numpy as np
+a = (np.random.RandomState(0).rand(64, 64, 3) * 255).astype('uint8')
+s = agm_codec.encode(a, 60); b = agm_codec.decode(s)
+assert b.shape == a.shape; print('  lossy RGB ok', len(s), 'B')
+g = (np.arange(128 * 128) % 256).astype('uint8').reshape(128, 128)
+assert np.array_equal(g, agm_codec.decode(agm_codec.encode(g, 100))); print('  q100 gray exact')
+" )
+
+echo "== AGM-P V1 standalone =="
+( cd "$ROOT/versions/v1/agm-p" && make -s && "$PYTHON" -c "
+import agm_p, numpy as np
+a = (np.random.RandomState(1).rand(48, 48, 3) * 255).astype('uint8')
+b = agm_p.decode(agm_p.encode(a, 70)); assert b.shape == a.shape; print('  lossy RGB ok')
+" )
+
+echo "== AGM-T Lite V1 (general file compressor) =="
+( cd "$ROOT/agm-t" && make -s test PYTHON="$PYTHON" )
+
+echo "ALL DONE"

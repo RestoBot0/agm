@@ -41,6 +41,7 @@ typedef struct {
     size_t pos;
     size_t cap;
     int first_byte;
+    int overflow;
 } RangeEnc;
 
 static void rc_enc_init(RangeEnc *rc, uint8_t *buf, size_t cap) {
@@ -52,6 +53,7 @@ static void rc_enc_init(RangeEnc *rc, uint8_t *buf, size_t cap) {
     rc->pos = 0;
     rc->cap = cap;
     rc->first_byte = 1;
+    rc->overflow = 0;
 }
 
 static inline void rc_enc_shift_low(RangeEnc *rc) {
@@ -60,7 +62,11 @@ static inline void rc_enc_shift_low(RangeEnc *rc) {
         uint32_t carry = (uint32_t)(rc->low >> 32);
         do {
             if (!rc->first_byte) {
-                rc->buf[rc->pos++] = (uint8_t)(temp + carry);
+                if (rc->pos < rc->cap) {
+                    rc->buf[rc->pos++] = (uint8_t)(temp + carry);
+                } else {
+                    rc->overflow = 1;
+                }
             } else {
                 rc->first_byte = 0;
             }
@@ -106,7 +112,14 @@ typedef struct {
     const uint8_t *buf;
     size_t pos;
     size_t len;
+    int truncated;
 } RangeDec;
+
+static inline uint8_t rc_dec_read_byte(RangeDec *rc) {
+    if (rc->pos < rc->len) return rc->buf[rc->pos++];
+    rc->truncated = 1;
+    return 0;
+}
 
 static void rc_dec_init(RangeDec *rc, const uint8_t *buf, size_t len) {
     rc->range = 0xFFFFFFFFU;
@@ -114,8 +127,9 @@ static void rc_dec_init(RangeDec *rc, const uint8_t *buf, size_t len) {
     rc->buf = buf;
     rc->pos = 0;
     rc->len = len;
+    rc->truncated = 0;
     for (int i = 0; i < 4; i++) {
-        rc->code = (rc->code << 8) | (rc->pos < rc->len ? rc->buf[rc->pos++] : 0);
+        rc->code = (rc->code << 8) | rc_dec_read_byte(rc);
     }
 }
 
@@ -136,7 +150,7 @@ static inline int rc_dec_bit2(RangeDec *rc, BiModel *mc, BiModel *mf) {
     }
     while (rc->range < 0x01000000U) {
         rc->range <<= 8;
-        rc->code = (rc->code << 8) | (rc->pos < rc->len ? rc->buf[rc->pos++] : 0);
+        rc->code = (rc->code << 8) | rc_dec_read_byte(rc);
     }
     bimodel_update(mc, bit);
     bimodel_update(mf, bit);
@@ -460,8 +474,8 @@ static void agm_predict_pixel(
     double P_geo = coherence * p_ray + (1.0 - coherence) * p_iso;
 
     /* 2. Expert E1: Gradient-Adjusted Edge Predictor (GAP) */
-    double dh = fabs(W - WW) + fabs(N - NW) + fabs(N - NE);
-    double dv = fabs(W - NW) + fabs(N - NN) + fabs(NE - NNE);
+    double dh = (double)(abs(W - WW) + abs(N - NW) + abs(N - NE));
+    double dv = (double)(abs(W - NW) + abs(N - NN) + abs(NE - NNE));
     double P_gap;
     if (dv - dh > 80.0) P_gap = W;
     else if (dh - dv > 80.0) P_gap = N;
@@ -480,7 +494,7 @@ static void agm_predict_pixel(
     double p_bh_xy = W + N - NW;
     double wx_bh = 1.0 / (1.0 + fabs(W - 2.0*NW + NNW) + dh);
     double wy_bh = 1.0 / (1.0 + fabs(N - 2.0*NW + NWW) + dv);
-    double wxy_bh = 1.0 / (1.0 + fabs(W - NW - N + NN));
+    double wxy_bh = 1.0 / (1.0 + (double)abs(W - NW - N + NN));
     double P_biharm = (wx_bh * p_bh_x + wy_bh * p_bh_y + wxy_bh * p_bh_xy) / (wx_bh + wy_bh + wxy_bh);
 
     /* 4. Expert E3: MED Clamped Surface */
@@ -725,6 +739,7 @@ static void agm_update_pixel(
     ChannelRLS *rls,
     const double *feat, int nfeat, int rls_ctx
 ) {
+    (void)h;
     int err_int = (int)val - pred_clamped;
     err_c[y * w + x] = (int16_t)err_int;
     if (err_int == 0) rls->zero_run++;
@@ -760,22 +775,24 @@ static void agm_update_pixel(
 }
 
 size_t agm_encode_lossless(const uint8_t *img, int w, int h, int channels, uint8_t *out_buf, size_t out_cap) {
-    out_buf[0] = 'A'; out_buf[1] = 'G'; out_buf[2] = 'M'; out_buf[3] = 'L';
-    out_buf[4] = (w >> 8) & 0xFF; out_buf[5] = w & 0xFF;
-    out_buf[6] = (h >> 8) & 0xFF; out_buf[7] = h & 0xFF;
-    out_buf[8] = (uint8_t)channels;
+    if (!img || !out_buf || w <= 0 || w > 65535 || h <= 0 || h > 65535 ||
+        (channels != 1 && channels != 3) || out_cap < 13u) return 0;
+    size_t npix = (size_t)w * (size_t)h;
+    if (npix > SIZE_MAX / (size_t)channels || npix > SIZE_MAX / sizeof(int16_t)) return 0;
 
     RangeEnc rc;
-    rc_enc_init(&rc, out_buf + 9, out_cap - 9);
     EntropyModels *em = malloc(sizeof(EntropyModels));
-    entropy_init(em);
-
-    size_t npix = (size_t)w * (size_t)h;
+    ChannelRLS *rls = malloc(sizeof(ChannelRLS));
     uint8_t *planes[3] = {NULL, NULL, NULL};
     int16_t *errs[3]   = {NULL, NULL, NULL};
+    size_t body_sz = 0;
+    int failed = 0;
+    if (!em || !rls) { failed = 1; goto cleanup; }
+    entropy_init(em);
     for (int c = 0; c < channels; c++) {
         planes[c] = malloc(npix);
         errs[c]   = calloc(npix, sizeof(int16_t));
+        if (!planes[c] || !errs[c]) { failed = 1; goto cleanup; }
     }
     if (channels == 1) {
         memcpy(planes[0], img, npix);
@@ -787,9 +804,13 @@ size_t agm_encode_lossless(const uint8_t *img, int w, int h, int channels, uint8
         }
     }
 
-    ChannelRLS *rls = malloc(sizeof(ChannelRLS));
-    double feat[MAX_FEAT];
+    out_buf[0] = 'A'; out_buf[1] = 'G'; out_buf[2] = 'M'; out_buf[3] = 'L';
+    out_buf[4] = (w >> 8) & 0xFF; out_buf[5] = w & 0xFF;
+    out_buf[6] = (h >> 8) & 0xFF; out_buf[7] = h & 0xFF;
+    out_buf[8] = (uint8_t)channels;
+    rc_enc_init(&rc, out_buf + 9, out_cap - 9);
 
+    double feat[MAX_FEAT];
     for (int c = 0; c < channels; c++) {
         rls_init(rls);
         for (int y = 0; y < h; y++) {
@@ -811,38 +832,44 @@ size_t agm_encode_lossless(const uint8_t *img, int w, int h, int channels, uint8
         }
     }
 
-    size_t body_sz = rc_enc_finish(&rc);
-    for (int c = 0; c < channels; c++) {
+    body_sz = rc_enc_finish(&rc);
+    if (rc.overflow) failed = 1;
+cleanup:
+    for (int c = 0; c < 3; c++) {
         free(planes[c]);
         free(errs[c]);
     }
     free(rls);
     free(em);
-    return 9 + body_sz;
+    return failed ? 0 : 9 + body_sz;
 }
 
 int agm_decode_lossless(const uint8_t *in_buf, size_t in_len, uint8_t *out_img) {
-    if (in_len < 9 || in_buf[0] != 'A' || in_buf[1] != 'G' || in_buf[2] != 'M' || in_buf[3] != 'L') return -1;
+    if (!in_buf || !out_img || in_len < 13u ||
+        in_buf[0] != 'A' || in_buf[1] != 'G' || in_buf[2] != 'M' || in_buf[3] != 'L') return -1;
     int w = ((int)in_buf[4] << 8) | in_buf[5];
     int h = ((int)in_buf[6] << 8) | in_buf[7];
     int channels = in_buf[8];
+    if (w <= 0 || h <= 0 || (channels != 1 && channels != 3)) return -1;
+    size_t npix = (size_t)w * (size_t)h;
+    if (npix > SIZE_MAX / (size_t)channels || npix > SIZE_MAX / sizeof(int16_t)) return -1;
 
     RangeDec rc;
-    rc_dec_init(&rc, in_buf + 9, in_len - 9);
+    int result = -1;
     EntropyModels *em = malloc(sizeof(EntropyModels));
-    entropy_init(em);
-
-    size_t npix = (size_t)w * (size_t)h;
+    ChannelRLS *rls = malloc(sizeof(ChannelRLS));
     uint8_t *planes[3] = {NULL, NULL, NULL};
     int16_t *errs[3]   = {NULL, NULL, NULL};
+    if (!em || !rls) goto cleanup;
+    entropy_init(em);
     for (int c = 0; c < channels; c++) {
         planes[c] = calloc(npix, 1);
         errs[c]   = calloc(npix, sizeof(int16_t));
+        if (!planes[c] || !errs[c]) goto cleanup;
     }
+    rc_dec_init(&rc, in_buf + 9, in_len - 9);
 
-    ChannelRLS *rls = malloc(sizeof(ChannelRLS));
     double feat[MAX_FEAT];
-
     for (int c = 0; c < channels; c++) {
         rls_init(rls);
         for (int y = 0; y < h; y++) {
@@ -864,6 +891,7 @@ int agm_decode_lossless(const uint8_t *in_buf, size_t in_len, uint8_t *out_img) 
         }
     }
 
+    if (rc.truncated) goto cleanup;
     if (channels == 1) {
         memcpy(out_img, planes[0], npix);
     } else {
@@ -873,14 +901,15 @@ int agm_decode_lossless(const uint8_t *in_buf, size_t in_len, uint8_t *out_img) 
             out_img[3 * i + 2] = planes[2][i];
         }
     }
-
-    for (int c = 0; c < channels; c++) {
+    result = 0;
+cleanup:
+    for (int c = 0; c < 3; c++) {
         free(planes[c]);
         free(errs[c]);
     }
     free(rls);
     free(em);
-    return 0;
+    return result;
 }
 
 /* =========================================================================
@@ -1208,6 +1237,7 @@ static void compute_subband_ctx(
 }
 
 static inline int predict_ll(const int32_t *qplane, int stride, int bw, int bh, int x, int y) {
+    (void)bw; (void)bh;
     if (x == 0 && y == 0) return 0;
     if (y == 0) return qplane[x - 1];
     if (x == 0) return qplane[(y - 1) * stride];
@@ -1472,6 +1502,8 @@ static void agm_upsample_chroma_guided(
 }
 
 size_t agm_encode_lossy(const uint8_t *img, int w, int h, int channels, int quality, uint8_t *out_buf, size_t out_cap) {
+    if (!img || !out_buf || w <= 0 || w > 65535 || h <= 0 || h > 65535 ||
+        (channels != 1 && channels != 3) || out_cap < 15u) return 0;
     quality = clamp_i(quality, 1, 99);
     double base_step = 48.0 * pow((100.0 - quality) / 50.0, 1.38);
     if (base_step < 1.0) base_step = 1.0;
@@ -1484,14 +1516,15 @@ size_t agm_encode_lossy(const uint8_t *img, int w, int h, int channels, int qual
     out_buf[9] = (uint8_t)quality;
     out_buf[10]= (uint8_t)sub_chroma;
 
+    size_t npix = (size_t)w * (size_t)h;
+    if (npix > SIZE_MAX / (size_t)channels || npix > SIZE_MAX / sizeof(double)) return 0;
     RangeEnc rc;
     rc_enc_init(&rc, out_buf + 11, out_cap - 11);
     WaveletModels *wm = malloc(sizeof(WaveletModels));
-    wmodels_init(wm);
-
-    size_t npix = (size_t)w * (size_t)h;
     double *Y = malloc(npix * sizeof(double));
     int32_t *qplane = calloc(npix, sizeof(int32_t));
+    if (!wm || !Y || !qplane) { free(wm); free(Y); free(qplane); return 0; }
+    wmodels_init(wm);
 
     if (channels == 1) {
         for (size_t i = 0; i < npix; i++) Y[i] = (double)img[i] - 128.0;
@@ -1500,6 +1533,9 @@ size_t agm_encode_lossy(const uint8_t *img, int w, int h, int channels, int qual
     } else {
         double *Co_full = malloc(npix * sizeof(double));
         double *Cg_full = malloc(npix * sizeof(double));
+        if (!Co_full || !Cg_full) {
+            free(Co_full); free(Cg_full); free(Y); free(qplane); free(wm); return 0;
+        }
         for (size_t i = 0; i < npix; i++) {
             double r = img[3 * i + 0];
             double g = img[3 * i + 1];
@@ -1517,6 +1553,10 @@ size_t agm_encode_lossy(const uint8_t *img, int w, int h, int channels, int qual
             int ch = (h + 1) >> 1;
             double *Co_sub = malloc((size_t)cw * ch * sizeof(double));
             double *Cg_sub = malloc((size_t)cw * ch * sizeof(double));
+            if (!Co_sub || !Cg_sub) {
+                free(Co_sub); free(Cg_sub); free(Co_full); free(Cg_full);
+                free(Y); free(qplane); free(wm); return 0;
+            }
             for (int cy = 0; cy < ch; cy++) {
                 for (int cx = 0; cx < cw; cx++) {
                     int x0 = 2 * cx, y0 = 2 * cy;
@@ -1550,31 +1590,36 @@ size_t agm_encode_lossy(const uint8_t *img, int w, int h, int channels, int qual
     }
 
     size_t body_sz = rc_enc_finish(&rc);
+    int overflow = rc.overflow;
     free(Y);
     free(qplane);
     free(wm);
-    return 11 + body_sz;
+    return overflow ? 0 : 11 + body_sz;
 }
 
 int agm_decode_lossy(const uint8_t *in_buf, size_t in_len, uint8_t *out_img) {
-    if (in_len < 11 || in_buf[0] != 'A' || in_buf[1] != 'G' || in_buf[2] != 'M' || in_buf[3] != 'P') return -1;
+    if (!in_buf || !out_img || in_len < 15u ||
+        in_buf[0] != 'A' || in_buf[1] != 'G' || in_buf[2] != 'M' || in_buf[3] != 'P') return -1;
     int w = ((int)in_buf[4] << 8) | in_buf[5];
     int h = ((int)in_buf[6] << 8) | in_buf[7];
     int channels = in_buf[8];
     int quality = in_buf[9];
     int sub_chroma = in_buf[10];
+    if (w <= 0 || h <= 0 || (channels != 1 && channels != 3) ||
+        quality < 1 || quality > 99 || (sub_chroma != 0 && sub_chroma != 1)) return -1;
 
     double base_step = 48.0 * pow((100.0 - quality) / 50.0, 1.38);
     if (base_step < 1.0) base_step = 1.0;
 
+    size_t npix = (size_t)w * (size_t)h;
+    if (npix > SIZE_MAX / (size_t)channels || npix > SIZE_MAX / sizeof(double)) return -1;
     RangeDec rc;
     rc_dec_init(&rc, in_buf + 11, in_len - 11);
     WaveletModels *wm = malloc(sizeof(WaveletModels));
-    wmodels_init(wm);
-
-    size_t npix = (size_t)w * (size_t)h;
     double *Y = calloc(npix, sizeof(double));
     int32_t *qplane = calloc(npix, sizeof(int32_t));
+    if (!wm || !Y || !qplane) { free(wm); free(Y); free(qplane); return -1; }
+    wmodels_init(wm);
 
     decode_wavelet_plane(&rc, wm, 0, Y, qplane, w, h, 4, base_step);
     dwt_2d_inv(Y, w, w, h, 4);
@@ -1586,6 +1631,9 @@ int agm_decode_lossy(const uint8_t *in_buf, size_t in_len, uint8_t *out_img) {
     } else {
         double *Co_full = calloc(npix, sizeof(double));
         double *Cg_full = calloc(npix, sizeof(double));
+        if (!Co_full || !Cg_full) {
+            free(Co_full); free(Cg_full); free(Y); free(qplane); free(wm); return -1;
+        }
         double chroma_step = base_step * (sub_chroma ? 1.02 : 1.15);
 
         if (sub_chroma) {
@@ -1594,6 +1642,10 @@ int agm_decode_lossy(const uint8_t *in_buf, size_t in_len, uint8_t *out_img) {
             double *Co_sub = calloc((size_t)cw * ch, sizeof(double));
             double *Cg_sub = calloc((size_t)cw * ch, sizeof(double));
             double *Y_sub  = malloc((size_t)cw * ch * sizeof(double));
+            if (!Co_sub || !Cg_sub || !Y_sub) {
+                free(Co_sub); free(Cg_sub); free(Y_sub); free(Co_full); free(Cg_full);
+                free(Y); free(qplane); free(wm); return -1;
+            }
 
             memset(qplane, 0, npix * sizeof(int32_t));
             decode_wavelet_plane(&rc, wm, 1, Co_sub, qplane, cw, ch, 4, chroma_step);
@@ -1643,10 +1695,11 @@ int agm_decode_lossy(const uint8_t *in_buf, size_t in_len, uint8_t *out_img) {
         free(Cg_full);
     }
 
+    int status = rc.truncated ? -1 : 0;
     free(Y);
     free(qplane);
     free(wm);
-    return 0;
+    return status;
 }
 
 
@@ -1658,20 +1711,21 @@ size_t agm_encode(const uint8_t *img, int w, int h, int channels, int quality, u
 }
 
 int agm_decode(const uint8_t *in_buf, size_t in_len, uint8_t *out_img, int *out_w, int *out_h, int *out_ch) {
-    if (in_len < 9 || in_buf[0] != 'A' || in_buf[1] != 'G' || in_buf[2] != 'M') return -1;
+    if (!in_buf || in_len < 9u || in_buf[0] != 'A' || in_buf[1] != 'G' || in_buf[2] != 'M') return -1;
+    if (in_buf[3] != 'L' && in_buf[3] != 'P') return -1;
     int w = ((int)in_buf[4] << 8) | in_buf[5];
     int h = ((int)in_buf[6] << 8) | in_buf[7];
     int ch = in_buf[8];
+    if (w <= 0 || h <= 0 || (ch != 1 && ch != 3)) return -1;
+    if (in_buf[3] == 'P' && (in_len < 15u || in_buf[9] < 1 || in_buf[9] > 99 || in_buf[10] > 1)) return -1;
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
     if (out_ch) *out_ch = ch;
     if (!out_img) return 0;
     if (in_buf[3] == 'L') {
         return agm_decode_lossless(in_buf, in_len, out_img);
-    } else if (in_buf[3] == 'P') {
-        return agm_decode_lossy(in_buf, in_len, out_img);
     }
-    return -1;
+    return agm_decode_lossy(in_buf, in_len, out_img);
 }
 
 /* =========================================================================
@@ -1688,9 +1742,12 @@ void agm_precondition_paeth_scanlines(
     uint8_t *out_rec_img,
     uint8_t *out_png_scanlines
 ) {
+    if (!img || !out_rec_img || !out_png_scanlines || w <= 0 || h <= 0 ||
+        (channels != 1 && channels != 3) || dz < 0 || step < 1) return;
     size_t row_bytes = (size_t)w * (size_t)channels;
-    double *err_next_row = calloc((w + 2) * channels, sizeof(double));
-    double *err_curr_row = calloc((w + 2) * channels, sizeof(double));
+    double *err_next_row = calloc(((size_t)w + 2u) * (size_t)channels, sizeof(double));
+    double *err_curr_row = calloc(((size_t)w + 2u) * (size_t)channels, sizeof(double));
+    if (!err_next_row || !err_curr_row) { free(err_next_row); free(err_curr_row); return; }
 
     for (int y = 0; y < h; y++) {
         uint8_t *scan = out_png_scanlines + (size_t)y * (row_bytes + 1);
@@ -1754,21 +1811,49 @@ void agm_precondition_paeth_scanlines(
  *   3. Non-Causal Target-Aware Bilateral Cross-Fiber Lifting (G -> R, B)
  *   4. Geodesic-Adaptive In-Loop PNG Manifold Quantization + Error Diffusion
  */
+static void agm_paeth_passthrough_scanlines(const uint8_t *img, int w, int h, int channels,
+                                            uint8_t *out_rec_img, uint8_t *out_png_scanlines) {
+    size_t rb = (size_t)w * (size_t)channels;
+    memcpy(out_rec_img, img, (size_t)h * rb);
+    for (int y = 0; y < h; y++) {
+        uint8_t *scan = out_png_scanlines + (size_t)y * (rb + 1u);
+        scan[0] = 4;
+        for (int x = 0; x < w; x++) for (int c = 0; c < channels; c++) {
+            size_t i = (size_t)y * rb + (size_t)x * (size_t)channels + (size_t)c;
+            int a = x ? img[i - (size_t)channels] : 0;
+            int b = y ? img[i - rb] : 0;
+            int ul = (x && y) ? img[i - rb - (size_t)channels] : 0;
+            int p = a + b - ul, da = abs(p - a), db = abs(p - b), dc = abs(p - ul);
+            int pred = (da <= db && da <= dc) ? a : ((db <= dc) ? b : ul);
+            scan[1u + (size_t)x * (size_t)channels + (size_t)c] = (uint8_t)(img[i] - pred);
+        }
+    }
+}
+
 void agm_manifold_png_engine(
     const uint8_t *img, int w, int h, int channels,
     int quality,
     uint8_t *out_rec_img,
     uint8_t *out_png_scanlines
 ) {
+    if (!img || !out_rec_img || !out_png_scanlines || w <= 0 || w > 65535 ||
+        h <= 0 || h > 65535 || (channels != 1 && channels != 3)) return;
     size_t npix = (size_t)w * (size_t)h;
-    uint8_t *agm_stage = malloc(npix * (size_t)channels);
+    if (npix > (SIZE_MAX - 8192u) / (2u * (size_t)channels)) return;
+    size_t bytes = npix * (size_t)channels;
+    uint8_t *agm_stage = malloc(bytes);
+    if (!agm_stage) {
+        agm_paeth_passthrough_scanlines(img, w, h, channels, out_rec_img, out_png_scanlines);
+        return;
+    }
 
     /* Stage 1: Project image through AGM Orthonormal CDF 9/7 Wavelet + Bilateral Manifold */
     int w_q = clamp_i(quality + 8, 30, 97);
-    size_t cap = npix * (size_t)channels * 2 + 8192;
+    size_t cap = bytes * 2u + 8192u;
     uint8_t *tmp_agm = malloc(cap);
-    size_t agm_sz = agm_encode_lossy(img, w, h, channels, w_q, tmp_agm, cap);
-    agm_decode_lossy(tmp_agm, agm_sz, agm_stage);
+    size_t agm_sz = tmp_agm ? agm_encode_lossy(img, w, h, channels, w_q, tmp_agm, cap) : 0;
+    if (!tmp_agm || agm_sz == 0 || agm_decode_lossy(tmp_agm, agm_sz, agm_stage) != 0)
+        memcpy(agm_stage, img, bytes);
     free(tmp_agm);
 
     double alpha_blend = (quality >= 92) ? 0.55 : ((quality >= 80) ? 0.80 : 1.0);
@@ -1782,8 +1867,14 @@ void agm_manifold_png_engine(
     double base_step = 3.0 + 18.0 * pow(t_norm, 1.30);
 
     size_t row_bytes = (size_t)w * (size_t)channels;
-    double *err_next_row = calloc((w + 4) * channels, sizeof(double));
-    double *err_curr_row = calloc((w + 4) * channels, sizeof(double));
+    double *err_next_row = calloc(((size_t)w + 4u) * (size_t)channels, sizeof(double));
+    double *err_curr_row = calloc(((size_t)w + 4u) * (size_t)channels, sizeof(double));
+    if (!err_next_row || !err_curr_row) {
+        free(err_next_row); free(err_curr_row);
+        agm_paeth_passthrough_scanlines(img, w, h, channels, out_rec_img, out_png_scanlines);
+        free(agm_stage);
+        return;
+    }
 
     /* Stage 2: Geodesic Structure-Tensor + Joint 3D Vector-Coupled PNG Manifold Encoding */
     for (int y = 0; y < h; y++) {
@@ -1818,7 +1909,7 @@ void agm_manifold_png_engine(
             int dz_i   = (int)floor(local_dz + 0.5);
 
             int pr[3];
-            double d[3];
+            double d[3] = {0.0, 0.0, 0.0};
             int q_diff[3] = {0, 0, 0};
 
             for (int c = 0; c < channels; c++) {
@@ -1902,6 +1993,8 @@ void agm_lattice_png_scanlines(
     uint8_t *out_scanlines,
     uint8_t *out_rec_img
 ) {
+    if (!img || !out_scanlines || !out_rec_img || w <= 0 || w > 65535 ||
+        h <= 0 || h > 65535 || (channels != 1 && channels != 3)) return;
     int stride = w * channels;
     int s = 2 * delta_max + 1;
 
@@ -1909,7 +2002,8 @@ void agm_lattice_png_scanlines(
         memcpy(out_rec_img, img, (size_t)h * stride);
         int hist[256];
         for (int i = 0; i < 256; i++) hist[i] = 1;
-        uint8_t cand[5][stride];
+        uint8_t *cand = (uint8_t *)malloc(5u * (size_t)stride);
+        if (!cand) return;
         for (int y = 0; y < h; y++) {
             const uint8_t *row = img + (size_t)y * stride;
             const uint8_t *prev = (y > 0) ? (img + (size_t)(y - 1) * stride) : NULL;
@@ -1919,20 +2013,20 @@ void agm_lattice_png_scanlines(
                 int a = (x >= channels) ? row[x - channels] : 0;
                 int b = prev ? prev[x] : 0;
                 int c = (prev && x >= channels) ? prev[x - channels] : 0;
-                cand[0][x] = (uint8_t)v;
-                cand[1][x] = (uint8_t)((v - a) & 0xFF);
-                cand[2][x] = (uint8_t)((v - b) & 0xFF);
-                cand[3][x] = (uint8_t)((v - ((a + b) >> 1)) & 0xFF);
+                cand[x] = (uint8_t)v;
+                cand[stride + x] = (uint8_t)((v - a) & 0xFF);
+                cand[2 * stride + x] = (uint8_t)((v - b) & 0xFF);
+                cand[3 * stride + x] = (uint8_t)((v - ((a + b) >> 1)) & 0xFF);
                 int p = a + b - c;
                 int pa = abs(p - a), pb = abs(p - b), pc = abs(p - c);
                 int pr = (pa <= pb && pa <= pc) ? a : ((pb <= pc) ? b : c);
-                cand[4][x] = (uint8_t)((v - pr) & 0xFF);
+                cand[4 * stride + x] = (uint8_t)((v - pr) & 0xFF);
             }
             int best_f = 4;
             double best_cost = 1e30;
             for (int f = 0; f < 5; f++) {
                 int rhist[256] = {0};
-                for (int x = 0; x < stride; x++) rhist[cand[f][x]]++;
+                for (int x = 0; x < stride; x++) rhist[cand[f * stride + x]]++;
                 double cost = 0.0;
                 for (int v = 0; v < 256; v++) {
                     if (rhist[v] > 0) {
@@ -1945,12 +2039,13 @@ void agm_lattice_png_scanlines(
                 }
             }
             dst_row[0] = (uint8_t)best_f;
-            memcpy(dst_row + 1, cand[best_f], stride);
+            memcpy(dst_row + 1, cand + best_f * stride, (size_t)stride);
             if (y % 8 == 7) {
                 for (int i = 0; i < 256; i++) hist[i] = (hist[i] >> 1) + 1;
             }
-            for (int x = 0; x < stride; x++) hist[cand[best_f][x]] += 2;
+            for (int x = 0; x < stride; x++) hist[cand[best_f * stride + x]] += 2;
         }
+        free(cand);
         return;
     }
 

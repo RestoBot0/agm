@@ -1,0 +1,7 @@
+# Runtime + test + benchmark dependencies for all AGM components.
+# C toolchain requirements: a C99 compiler (gcc or clang), GNU make, zlib headers (for AGM-L V2),
+# and libgomp/libomp when building AGM-L V2 / AGM-P2 with OPENMP=1 (default).
+numpy>=1.24
+Pillow>=10.0
+pytest>=7.4
+scikit-image>=0.21
