@@ -74,7 +74,7 @@ jobs:
         run: |
           make clean
           make build OPENMP=0
-          python -m pytest -q tests versions/v2/agm-l/tests
+          python -m pytest -q tests
 
   full-bitstream-regression:
     runs-on: ubuntu-latest

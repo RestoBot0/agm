@@ -18,10 +18,10 @@ endif
 all: libagm_l2.so
 
 libagm_l2.so: agm_codec.c agm_codec.h agm_l1_core.c agm_l1_core.h agm_bilateral_lut.h
-	$(CC) $(CFLAGS) -shared agm_codec.c agm_l1_core.c $(LDFLAGS) -lz -lm -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -shared agm_codec.c agm_l1_core.c $(LDFLAGS) -lz -lm -o $@
 
 clean:
 	rm -f libagm_l2.so
 
 test: libagm_l2.so
-	$(PYTHON) -m unittest discover -s tests -v
+	PYTHONPATH=$(abspath ../../..) $(PYTHON) -m unittest discover -s ../../../tests/agm_l2 -v

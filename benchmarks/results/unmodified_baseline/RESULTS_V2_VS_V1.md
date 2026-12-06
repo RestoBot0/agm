@@ -159,4 +159,4 @@ python3 -m pip install -r requirements-dev.txt
 python3 benchmarks/benchmark_v2_vs_v1.py
 ```
 
-Raw per-run data: [`results/lossless.csv`](results/lossless.csv), [`results/lossy.csv`](results/lossy.csv), [`results/rate_distortion.csv`](results/rate_distortion.csv), [`results/summary.json`](results/summary.json).
+Raw per-run data: [`lossless.csv`](lossless.csv), [`lossy.csv`](lossy.csv), [`rate_distortion.csv`](rate_distortion.csv), [`summary.json`](summary.json).

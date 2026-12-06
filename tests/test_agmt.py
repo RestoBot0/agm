@@ -40,8 +40,8 @@ def test_cm_codec_roundtrip(agmt):
 
 def test_bwt_order2_limit_tag_regression(agmt):
     """encode_generic must record lim[2] (not lim[1]=256) so tag-0 order>=2 streams decode."""
-    import backend
-    import x34
+    backend = agmt.backend
+    x34 = agmt.x34
 
     raw = bytes(((i * 131 + (i >> 2) * 17 + (i >> 6) * 7) ^ (i >> 11)) & 0xFF for i in range(30000))
     last, _ = backend.bwt_transform(raw)

@@ -180,7 +180,7 @@ def _main():
     args = parser.parse_args()
     if args.command == "encode":
         if not (1 <= args.quality <= 99):
-            parser.error("--quality must be in 1..99 (AGM-P V1 is lossy; use versions/v1 or versions/v2/agm-l for lossless)")
+            parser.error("--quality must be in 1..99 (AGM-P V1 is lossy; use versions/v1/unified or versions/v2/agm-l for lossless)")
         size = encode_file(args.input, args.output, args.quality)
         print(f"Encoded {args.input} -> {args.output} [AGM-P V1 q={args.quality}]: {size:,} bytes")
     elif args.command == "decode":

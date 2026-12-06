@@ -21,20 +21,20 @@ all shared libraries are rebuilt from C source with `-Wall -Wextra -Werror`.
 
 | Bundle path | Repository path | Role |
 |---|---|---|
-| *(pre-existing repo `versions/v1/`)* | `versions/v1/` | Unified AGM V1 (`AGML` lossless + `AGMP` lossy) |
+| *(pre-existing repo `versions/v1/`)* | `versions/v1/unified/` | Unified AGM V1 (`AGML` lossless + `AGMP` lossy) |
 | `AGM-P/v1/` | `versions/v1/agm-p/` | Standalone AGM-P V1 (`AGMP` lossy + PNG preconditioners) |
 | `AGM-L2-2.3ex/` | `versions/v2/agm-l/` | **AGM-L V2** (product **AGM-L2**, implementation **2.3ex**, wire magic `AGM2` v2.3) |
 | `AGM-P/P2/` | `versions/v2/agm-p/` | **AGM-P V2** (**AGM-P2**: `AGMP` passthrough / `AGP2` v1+v2 / `AGML` / `AGL2`) |
-| `AGM-T-Lite-V1/` | `agm-t/` | AGM-T Lite V1 general-purpose file compressor (not an image format) |
+| `AGM-T-Lite-V1/` | `versions/v1/agm-t/` | AGM-T Lite V1 general-purpose file compressor (not an image format) |
 | `VERIFY_ALL.sh` | `scripts/verify_all.sh` | Adapted to repository paths |
 
 `AGM3` was not part of `AGMCONTEXT.zip` (excluded upstream per prior instruction).
 Stale AGM-T V35 recovery notes referencing nonexistent `src/`, `docs/`, `recovered/`,
-and AGM3 cutpoints were replaced with accurate `agm-t/README.md` documentation.
+and AGM3 cutpoints were replaced with accurate `versions/v1/agm-t/README.md` documentation.
 
 ## 3. C hardening (bitstream-preserving for all image codecs)
 
-Applied to `versions/v1/agm_codec.c`, `versions/v1/agm-p/agm_codec.c`,
+Applied to `versions/v1/unified/agm_codec.c`, `versions/v1/agm-p/agm_codec.c`,
 `versions/v2/agm-p/agm_codec.c`, and `versions/v2/agm-l/agm_l1_core.c`:
 
 1. **Range-coder bounds & truncation detection**
@@ -59,7 +59,7 @@ Applied to `versions/v1/agm_codec.c`, `versions/v1/agm-p/agm_codec.c`,
    - Added the missing entry guard in `versions/v2/agm-l/agm_l1_core.c`'s
      `agm_lattice_png_scanlines`.
 4. **Compiler warnings → `-Werror` clean**
-   - `versions/v1/Makefile` and `versions/v1/agm-p/Makefile` now use `-Werror`
+   - `versions/v1/unified/Makefile` and `versions/v1/agm-p/Makefile` now use `-Werror`
      (matching `versions/v2/agm-l` and `versions/v2/agm-p`).
    - Fixed `fabs(int)` → `abs(int)`, uninitialized `double d[3]`, `predict_ll`
      return-path / unused warnings, and `PAETH_PRECONDITIONER_FIX`.
@@ -68,8 +68,8 @@ Applied to `versions/v1/agm_codec.c`, `versions/v1/agm-p/agm_codec.c`,
      (verified with full pytest suite under `OPENMP=0`).
    - Root `Makefile` build/clean loops use `set -e` so any subcomponent failure
      fails the build immediately.
-   - `agm-t/agm_cm.c`: removed unused `apm_init`/`apm_ready`.
-   - `agm-t/native_method_d_full.c`: fixed `-Wmisleading-indentation`, added NULL
+   - `versions/v1/agm-t/agm_cm.c`: removed unused `apm_init`/`apm_ready`.
+   - `versions/v1/agm-t/native_method_d_full.c`: fixed `-Wmisleading-indentation`, added NULL
      guards, and freed partially initialized model tables on `calloc` failure.
 
 ### Bitstream equivalence evidence
@@ -102,7 +102,7 @@ Applied to `versions/v1/agm_codec.c`, `versions/v1/agm-p/agm_codec.c`,
 
 ## 4. AGM-T Lite V1 functional & safety fixes
 
-`agm-t/agmt_lite.py` is a general file compressor; fixes here do not affect image streams:
+`versions/v1/agm-t/agmt_lite.py` is a general file compressor; fixes here do not affect image streams:
 
 1. **Wire bug fix (`BWT1` order-2 limit tag):** `encode_generic` wrote `lim[1]`
    (always `256`) instead of `lim[2]` (`16384` for tag 0, `256` for tag 1), while
@@ -120,7 +120,7 @@ Applied to `versions/v1/agm_codec.c`, `versions/v1/agm-p/agm_codec.c`,
 4. **File-safety:** `decode_file` no longer overwrites the input file when given a
    path without `.agmt` or an output path equal to the input; `encode_file`
    likewise refuses in-place overwrite; `_selftest()` finds `benchmark/` in either
-   `agm-t/benchmark` or the repository root.
+   `versions/v1/agm-t/benchmark` or the repository root.
 5. **CLI:** added `agmt_lite.py info INPUT`.
 
 ## 5. Python SDK / CLI hardening
@@ -151,3 +151,27 @@ Applied to `versions/v1/agm_codec.c`, `versions/v1/agm-p/agm_codec.c`,
 - **Rate-distortion & reporting:** finite-only RD means, RGBA excluded from
   JPEG/lossy-RGB RD tables (where JPEG/V1 cannot represent alpha), exact per-image
   V1-byte win counts, and explicit P2 stream-selection audit.
+
+## 7. Repository layout normalization & Python namespace
+
+To keep every level of the tree uniform (no source files mixed with component
+subdirectories, no components floating outside the release tree):
+
+- `versions/v1/{agm_codec.c,agm_codec.h,agm_codec.py,Makefile,README.md}` →
+  `versions/v1/unified/`, matching `versions/v1/agm-p/` and `versions/v2/{agm-l,agm-p}/`.
+- Root `agm-t/` → `versions/v1/agm-t/` (AGM-T Lite V1, frame version 1);
+  `09_V1_FINAL_RESULTS.md` → `RESULTS_V1.md`; `SETUP.md` folded into `README.md`.
+- `versions/v2/agm-l/tests/` → `tests/agm_l2/`, so a single `pytest -q tests` at the
+  repository root discovers the entire test suite.
+- `benchmarks/results/unmodified_baseline/results/*` flattened to
+  `benchmarks/results/unmodified_baseline/*` (no `results/results` nesting).
+- Added release index docs: `versions/README.md`, `versions/v1/README.md`,
+  `versions/v2/README.md`, and `benchmarks/README.md`.
+- Added top-level `agm/` Python package (`agm.v1.{unified,agm_p,agm_t}`,
+  `agm.v2.{agm_l,agm_p}`) with lazy, collision-free component loading.
+  AGM-T helpers (`x34`, `backend`, `cm_backend`) load under private `_agm_t_*`
+  module names without mutating `sys.path` or shadowing user modules.
+- All C `Makefile`s honor standard `$(CPPFLAGS)` in addition to `$(CFLAGS)`/`$(LDFLAGS)`.
+
+No C encoder/decoder logic or wire bytes changed during the layout move; the
+304/304 golden manifest and 336/336 full-run parity checks still apply unchanged.

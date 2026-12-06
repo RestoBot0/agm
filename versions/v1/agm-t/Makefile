@@ -6,10 +6,10 @@ PYTHON ?= python3
 all: libagmt_md.so libagm_cm.so
 
 libagmt_md.so: native_method_d_full.c
-	$(CC) $(CFLAGS) -shared $< -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -shared $< -o $@
 
 libagm_cm.so: agm_cm.c
-	$(CC) $(CFLAGS) -shared $< -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -shared $< -o $@
 
 test: all
 	$(PYTHON) agmt_lite.py test

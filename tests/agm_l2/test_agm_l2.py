@@ -4,8 +4,10 @@ from pathlib import Path
 
 import numpy as np
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-import agm_codec  # noqa: E402
+_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+from agm.v2 import agm_l as agm_codec  # noqa: E402
 import ctypes
 
 

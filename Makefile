@@ -3,9 +3,9 @@ OPENMP ?= 1
 NATIVE ?= 0
 REPEATS ?= 3
 
-SUBDIRS := versions/v1 versions/v1/agm-p versions/v2/agm-l versions/v2/agm-p agm-t
+SUBDIRS := versions/v1/unified versions/v1/agm-p versions/v1/agm-t versions/v2/agm-l versions/v2/agm-p
 
-.PHONY: all build test test-unit test-hashes test-agmt benchmark benchmark-quick verify clean
+.PHONY: all build test test-unit test-agmt test-hashes benchmark benchmark-quick verify clean
 
 all: build
 
@@ -18,10 +18,10 @@ build:
 test: build test-unit test-agmt test-hashes
 
 test-unit:
-	$(PYTHON) -m pytest -q tests versions/v2/agm-l/tests
+	$(PYTHON) -m pytest -q tests
 
 test-agmt:
-	$(MAKE) -s -C agm-t test PYTHON=$(PYTHON)
+	$(MAKE) -s -C versions/v1/agm-t test PYTHON=$(PYTHON)
 
 # Verifies lossless + lossy streams against the frozen pre-hardening baseline manifest
 # (subset in --quick mode; all 304 stream + sweep hashes in full mode).
@@ -36,8 +36,8 @@ benchmark-quick: build
 	$(PYTHON) benchmarks/benchmark_v2_vs_v1.py --quick --out-dir benchmarks/output/quick
 
 verify:
-	sh scripts/verify_all.sh
+	PYTHON=$(PYTHON) sh scripts/verify_all.sh
 
 clean:
 	@set -e; for d in $(SUBDIRS); do $(MAKE) -s -C $$d clean; done
-	rm -rf .pytest_cache tests/__pycache__
+	rm -rf .pytest_cache tests/__pycache__ tests/agm_l2/__pycache__

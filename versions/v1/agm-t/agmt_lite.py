@@ -22,11 +22,30 @@ Usage:
 from __future__ import annotations
 
 import binascii
+import importlib.util
 import struct
 import sys
 from pathlib import Path
 
-import x34
+
+def _load_sibling(stem: str):
+    """Load a helper beside this file under a private name without mutating sys.path."""
+    qualname = f"_agm_t_{stem}"
+    mod = sys.modules.get(qualname)
+    if mod is None:
+        path = Path(__file__).resolve().with_name(f"{stem}.py")
+        spec = importlib.util.spec_from_file_location(qualname, path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load AGM-T helper {path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[qualname] = mod
+        spec.loader.exec_module(mod)
+    return mod
+
+
+x34 = _load_sibling("x34")
+backend = _load_sibling("backend")
+cm_backend = _load_sibling("cm_backend")
 
 MAGIC = b"AGMT"
 VERSION = 1          # AGM-T V1: first public release, no legacy compatibility
@@ -67,7 +86,6 @@ _PROBE = 1536 * 1024     # sampled window used to choose parameters
 
 def _pick_params(mtf: bytes) -> tuple[int, tuple, int]:
     """Choose PPM order + limits from a sample of the MTF stream, not the whole thing."""
-    import backend
     from collections import Counter
     sample = mtf[:_PROBE]
     if len(sample) >= 65536:
@@ -85,7 +103,6 @@ def _pick_params(mtf: bytes) -> tuple[int, tuple, int]:
 
 def encode_generic(raw: bytes) -> bytes | None:
     """BWT + MTF/RLE + Method-D PPM over raw bytes. Fully self-contained: native only."""
-    import backend
     if not 256 <= len(raw) <= 10 * 1024 * 1024:
         return None
     last, primary = backend.bwt_transform(raw)
@@ -100,7 +117,6 @@ def encode_generic(raw: bytes) -> bytes | None:
 
 
 def _decode_bwt_part(payload: bytes, expected_raw_len: int | None = None) -> bytes:
-    import backend
     base = _BWT_HEADER.size
     if len(payload) < base + 3:
         raise AgmtError("truncated generic BWT payload header")
@@ -212,7 +228,6 @@ def decode_chunked(payload: bytes, expected_raw_len: int | None = None) -> bytes
 
 def encode_cm(raw: bytes) -> bytes | None:
     """AGM-CM: bitwise context-mixing coder. Native, no external libraries."""
-    import cm_backend
     if not 4_096 <= len(raw) <= 12 * 1024 * 1024:
         return None
     best = None
@@ -232,7 +247,6 @@ def _check_cm_params(tbits: int, stride: int) -> None:
 
 def cm_decode_raw(part: bytes, expected_raw_len: int | None = None) -> bytes:
     """Chunked CM part: raw_len(4) + tbits(1) + stride(1) + coded."""
-    import cm_backend
     if len(part) < 6:
         raise AgmtError("truncated chunked AGM-CM header")
     raw_len = int.from_bytes(part[:4], "big")
@@ -286,7 +300,6 @@ def decode(stream: bytes) -> bytes:
             if raw_len < 1 or len(body) < 2:
                 raise AgmtError("truncated AGM-CM frame")
             _check_cm_params(body[0], body[1])
-            import cm_backend
             out = cm_backend.decode(body[2:], raw_len, body[0], body[1])
         elif codec == CODEC_BWT_PPM:
             out = decode_generic(body, raw_len)
@@ -330,8 +343,10 @@ def decode_file(src: Path, dst: Path | None = None) -> tuple[Path, int]:
 def _selftest() -> int:
     cases = []
     here = Path(__file__).resolve().parent
-    bench = next((p for p in (here / "benchmark", here.parent / "benchmark") if p.is_dir()),
-                 here / "benchmark")
+    bench = next(
+        (p for p in (here / "benchmark", here.parents[2] / "benchmark") if p.is_dir()),
+        here / "benchmark",
+    )
 
     # 1. dense XML -> must take the compressed path
     xml = bench / "silesia_xml"

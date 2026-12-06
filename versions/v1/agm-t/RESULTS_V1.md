@@ -1,11 +1,13 @@
 # AGM-T V1 — native-only results (recorded upstream)
 
-> Historical results recorded when AGM-T Lite V1 was finalized upstream.
-> Paths below such as `src/agm_cm.c` correspond to `agm-t/agm_cm.c` in this
+> Historical results recorded when AGM-T Lite V1 was finalized upstream (originally
+> named `09_V1_FINAL_RESULTS.md`).
+> Paths below such as `src/agm_cm.c` correspond to `versions/v1/agm-t/agm_cm.c` in this
 > repository. Reproducing the Silesia rows requires the Silesia corpus under
-> `agm-t/benchmark/` (not committed to Git). Without the corpus, `make test` runs
-> the built-in synthetic cases; `pytest ../../tests/test_agmt.py` additionally
-> covers AGM-CM, >12 MiB chunked frames, limit-tag decoding, and malformed frames.
+> `versions/v1/agm-t/benchmark/` (not committed to Git). Without the corpus,
+> `make -C versions/v1/agm-t test` runs the built-in synthetic cases;
+> `pytest tests/test_agmt.py` from the repo root additionally covers AGM-CM,
+> >12 MiB chunked frames, limit-tag decoding, and malformed frames.
 
 LZMA is gone. Every byte of every frame is produced by AGM's own code:
 BWT (C99), MTF/RLE (Python), Method-D PPM (C99), XML tokenizer + front-coded

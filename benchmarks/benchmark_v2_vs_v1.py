@@ -2,12 +2,12 @@
 """Reproducible benchmark: AGM image formats V2 vs V1 (plus PNG / WebP / JPEG references).
 
 Lossless:
-  - AGM-L V1          (versions/v1,        "AGML" 9-byte header)
+  - AGM-L V1          (versions/v1/unified, "AGML" 9-byte header)
   - AGM-L V2 (2.3ex)  (versions/v2/agm-l,  "AGM2" v2.3 tiled container: zlib / RefTile / RefTile-EX)
   - Reference: PNG-9 (optimize=True), WebP-Lossless (quality=100, method=6)
 
 Lossy:
-  - AGM-P V1          (versions/v1,        "AGMP" 11-byte header)
+  - AGM-P V1          (versions/v1/unified, "AGMP" 11-byte header)
   - AGM-P2 V2 cand.   (versions/v2/agm-p,  "AGP2" v1/v2 or byte-identical "AGMP" passthrough)
   - Standalone V1 P   (versions/v1/agm-p,  "AGMP" -- verified byte-identical to unified V1)
   - Reference: JPEG (optimize=True), WebP lossy (method=6), both at equal quality and at
@@ -80,10 +80,10 @@ class Codecs:
 
 
 def load_codecs(root: Path) -> Codecs:
-    v1_dir = root / "versions" / "v1"
+    v1_dir = root / "versions" / "v1" / "unified"
     l2_dir = root / "versions" / "v2" / "agm-l"
     p2_dir = root / "versions" / "v2" / "agm-p"
-    p1s_dir = v1_dir / "agm-p"
+    p1s_dir = root / "versions" / "v1" / "agm-p"
     v1 = _load_module("bench_agm_v1", v1_dir / "agm_codec.py", v1_dir, "libagm.so")
     l2 = _load_module("bench_agm_v2_l", l2_dir / "agm_codec.py", l2_dir, "libagm_l2.so")
     p2 = _load_module("bench_agm_v2_p", p2_dir / "agm_codec.py", p2_dir, "libagm_p2.so")
@@ -1059,10 +1059,11 @@ def write_markdown_report(
     lines.append("python3 benchmarks/benchmark_v2_vs_v1.py")
     lines.append("```")
     lines.append("")
-    lines.append("Raw per-run data: [`results/lossless.csv`](results/lossless.csv), "
-                 "[`results/lossy.csv`](results/lossy.csv), "
-                 "[`results/rate_distortion.csv`](results/rate_distortion.csv), "
-                 "[`results/summary.json`](results/summary.json).")
+    rel = "results/" if (path.parent / "results").is_dir() else ""
+    lines.append(f"Raw per-run data: [`{rel}lossless.csv`]({rel}lossless.csv), "
+                 f"[`{rel}lossy.csv`]({rel}lossy.csv), "
+                 f"[`{rel}rate_distortion.csv`]({rel}rate_distortion.csv), "
+                 f"[`{rel}summary.json`]({rel}summary.json).")
     lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8")
 
@@ -1103,7 +1104,8 @@ _BOOL_COLS = {"bit_exact", "alpha_exact", "jpeg_feasible", "webp_feasible"}
 
 
 def _read_saved_run(out_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], dict]:
-    res = out_dir / "results"
+    # Accept either a benchmark --out-dir (containing results/) or a flat archived results folder.
+    res = out_dir if (out_dir / "summary.json").is_file() else out_dir / "results"
     summary = json.loads((res / "summary.json").read_text(encoding="utf-8"))
 
     def load_csv(name: str) -> list[dict[str, Any]]:
@@ -1165,7 +1167,7 @@ def _hardening_parity_block(
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--source-root", type=Path, default=REPO_ROOT,
-                    help="Repository-style root containing versions/v1 and versions/v2 (default: this repo)")
+                    help="Repository-style root containing versions/v1/{unified,agm-p} and versions/v2/{agm-l,agm-p}")
     ap.add_argument("--out-dir", type=Path, default=DEFAULT_OUT,
                     help="Directory for RESULTS_V2_VS_V1.md and results/*.csv|json")
     ap.add_argument("--render-from-results", type=Path, default=None, metavar="OUT_DIR",

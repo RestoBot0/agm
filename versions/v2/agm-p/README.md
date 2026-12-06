@@ -11,6 +11,15 @@ Build with `make` (`OPENMP=0` for compilers without OpenMP). On import,
 sources. Inputs must be `uint8`; headers are validated before allocation and
 decoding enforces a 100 MP Python pixel cap (`MAX_DECODE_PIXELS`).
 
+From the repository root, import it alongside AGM-L V2 without module-name collisions:
+
+```python
+from agm.v2 import agm_l, agm_p
+
+lossy_rgba = agm_p.encode(rgba_uint8, quality=85)   # lossy RGB + exact AGML alpha sidecar
+exact_rgba = agm_l.encode_reftile(rgba_uint8, tile=(512, 512))  # bit-exact RGBA
+```
+
 ## Current size/quality policy
 
 For grayscale and RGB, inputs that do not pass the narrow edge-refinement selector normally return their original AGM-P V1 stream byte-for-byte. One exception is a spatially constant image: P2 can store its exact flat color in a compact version-2 stream when that is smaller than the V1 stream. When edge refinement is selected, the encoder decodes both candidates and keeps the AGP2 stream only if its complete size is no larger than same-quality V1 and its reconstructed RGB/grayscale MSE is strictly lower; otherwise it falls back to V1. Exact V1 reconstructions have infinite PSNR and cannot have strictly higher PSNR; they can only be matched while reducing bytes. RGBA uses AGP2 because its alpha plane is carried losslessly in a separate AGM-L payload; V1 has no matching RGBA stream for this comparison.

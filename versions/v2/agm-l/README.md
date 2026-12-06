@@ -17,9 +17,12 @@ Required supporting files, included here:
 - `agm_l1_core.c`, `agm_l1_core.h` — lossless predictor/range-coder core used by RefTile payloads.
 - `agm_bilateral_lut.h` — lookup table required by the core.
 - `Makefile` — native build and test targets.
-- `tests/` — 23 unit and safety tests.
 
-All of these files are required to build or test this V2 directory. Keep the support files here; the build does not depend on source files outside this directory. The repository-level MIT license remains at the repository root.
+The 23 unit and safety tests live centrally in [`tests/agm_l2/`](../../../tests/agm_l2/)
+(`make test` here runs them via `unittest`; `pytest -q tests` at the repository root
+runs them together with all cross-version suites). All C/Python files in this folder
+are required to build the codec; the C build has no source dependencies outside this
+directory. The repository-level MIT license remains at the repository root.
 
 ## Build and test
 
@@ -88,6 +91,9 @@ reconstructed = agm_codec.decode(stream, threads=0)
 assert np.array_equal(image, reconstructed)
 print(info)
 ```
+
+From the repository root, prefer the collision-free namespace import
+`from agm.v2 import agm_l as agm_codec` instead of adding this folder to `sys.path`.
 
 The API also provides `encode_reftile_ex` for the explicit experimental entry point, `encode` for the zlib path, `decode`, `get_info`, `encode_file`, and `decode_file`.
 

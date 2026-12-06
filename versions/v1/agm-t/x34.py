@@ -4,8 +4,26 @@ X34J = magic|raw|token_len|primary|mtf_len|dict_len|2|bits|coded_len|dict_coded_
 X34K = identical, only mtf_children=True
 """
 from __future__ import annotations
-import collections, re
-import backend
+import collections, importlib.util, re, sys
+from pathlib import Path
+
+
+def _load_sibling(stem: str):
+    """Load a helper beside this file under a private name without mutating sys.path."""
+    qualname = f"_agm_t_{stem}"
+    mod = sys.modules.get(qualname)
+    if mod is None:
+        path = Path(__file__).resolve().with_name(f"{stem}.py")
+        spec = importlib.util.spec_from_file_location(qualname, path)
+        if spec is None or spec.loader is None:
+            raise ImportError(f"Cannot load AGM-T helper {path}")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[qualname] = mod
+        spec.loader.exec_module(mod)
+    return mod
+
+
+backend = _load_sibling("backend")
 
 MAX_MATCH_BYTES = 8 * 1024 * 1024
 V34_XML_PPM_SORTED_LIMITS = (0, 256, 256, 16384, 16384, 8192, 4096, 2048, 1024)

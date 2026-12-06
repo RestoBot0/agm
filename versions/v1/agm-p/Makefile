@@ -17,7 +17,7 @@ endif
 all: libagm_p.so
 
 libagm_p.so: agm_codec.c agm_codec.h
-	$(CC) $(CFLAGS) -shared agm_codec.c $(LDFLAGS) -lm -o $@
+	$(CC) $(CPPFLAGS) $(CFLAGS) -shared agm_codec.c $(LDFLAGS) -lm -o $@
 
 clean:
 	rm -f libagm_p.so

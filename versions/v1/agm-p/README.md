@@ -39,7 +39,9 @@ python3 agm_p.py info output.agm
 The `AGMP` V1 stream header is 11 bytes and includes quality (1..99) and
 chroma-subsampling metadata (`0` = 4:4:4, `1` = guided 4:2:0 for RGB at q < 90).
 For every grayscale/RGB input and q=1..99, `agm_p.encode()` produces the exact
-same bytes as `versions/v1/agm_codec.py`'s lossy mode (covered by
-`tests/test_cross_version.py`). This component only handles V1 `AGMP` native
-streams; use `versions/v1` or `versions/v2/agm-l` for `AGML`/`AGM2` lossless
-streams, and `versions/v2/agm-p` for AGM-P2 (`AGP2` / RGBA).
+same bytes as [`versions/v1/unified/agm_codec.py`](../unified/agm_codec.py)'s lossy mode (covered by
+`tests/test_cross_version.py`). From the repository root, import it via
+`from agm.v1 import agm_p`. This component only handles V1 `AGMP` native
+streams; use [`../unified/`](../unified/) or [`../../v2/agm-l/`](../../v2/agm-l/)
+for `AGML`/`AGM2` lossless streams, and [`../../v2/agm-p/`](../../v2/agm-p/) for
+AGM-P2 (`AGP2` / RGBA).
