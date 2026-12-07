@@ -25,7 +25,7 @@ all shared libraries are rebuilt from C source with `-Wall -Wextra -Werror`.
 | `AGM-P/v1/` | `versions/v1/agm-p/` | Standalone AGM-P V1 (`AGMP` lossy + PNG preconditioners) |
 | `AGM-L2-2.3ex/` | `versions/v2/agm-l/` | **AGM-L V2** (product **AGM-L2**, implementation **2.3ex**, wire magic `AGM2` v2.3) |
 | `AGM-P/P2/` | `versions/v2/agm-p/` | **AGM-P V2** (**AGM-P2**: `AGMP` passthrough / `AGP2` v1+v2 / `AGML` / `AGL2`) |
-| `AGM-T-Lite-V1/` | `versions/v1/agm-t/` | AGM-T Lite V1 general-purpose file compressor (not an image format) |
+| `AGM-T-Lite-V1/` *(upstream transfer name)* | `versions/v1/agm-t/` | **AGM-T V1** general-purpose file compressor (not an image format; "Lite" was packaging-only for transfer) |
 | `VERIFY_ALL.sh` | `scripts/verify_all.sh` | Adapted to repository paths |
 
 `AGM3` was not part of `AGMCONTEXT.zip` (excluded upstream per prior instruction).
@@ -100,9 +100,9 @@ Applied to `versions/v1/unified/agm_codec.c`, `versions/v1/agm-p/agm_codec.c`,
   header-declared C signatures and probe-then-allocate caller sizing —
   **0 sanitizer errors**.
 
-## 4. AGM-T Lite V1 functional & safety fixes
+## 4. AGM-T V1 functional & safety fixes
 
-`versions/v1/agm-t/agmt_lite.py` is a general file compressor; fixes here do not affect image streams:
+`versions/v1/agm-t/agmt.py` is a general file compressor; fixes here do not affect image streams:
 
 1. **Wire bug fix (`BWT1` order-2 limit tag):** `encode_generic` wrote `lim[1]`
    (always `256`) instead of `lim[2]` (`16384` for tag 0, `256` for tag 1), while
@@ -121,7 +121,7 @@ Applied to `versions/v1/unified/agm_codec.c`, `versions/v1/agm-p/agm_codec.c`,
    path without `.agmt` or an output path equal to the input; `encode_file`
    likewise refuses in-place overwrite; `_selftest()` finds `benchmark/` in either
    `versions/v1/agm-t/benchmark` or the repository root.
-5. **CLI:** added `agmt_lite.py info INPUT`.
+5. **CLI:** added `agmt.py info INPUT`.
 
 ## 5. Python SDK / CLI hardening
 
@@ -159,7 +159,7 @@ subdirectories, no components floating outside the release tree):
 
 - `versions/v1/{agm_codec.c,agm_codec.h,agm_codec.py,Makefile,README.md}` →
   `versions/v1/unified/`, matching `versions/v1/agm-p/` and `versions/v2/{agm-l,agm-p}/`.
-- Root `agm-t/` → `versions/v1/agm-t/` (AGM-T Lite V1, frame version 1);
+- Root `agm-t/` → `versions/v1/agm-t/` (AGM-T V1, frame version 1);
   `09_V1_FINAL_RESULTS.md` → `RESULTS_V1.md`; `SETUP.md` folded into `README.md`.
 - `versions/v2/agm-l/tests/` → `tests/agm_l2/`, so a single `pytest -q tests` at the
   repository root discovers the entire test suite.
@@ -172,6 +172,10 @@ subdirectories, no components floating outside the release tree):
   AGM-T helpers (`x34`, `backend`, `cm_backend`) load under private `_agm_t_*`
   module names without mutating `sys.path` or shadowing user modules.
 - All C `Makefile`s honor standard `$(CPPFLAGS)` in addition to `$(CFLAGS)`/`$(LDFLAGS)`.
+- Dropped the transfer-only **"Lite"** nametag: the product is **AGM-T V1** throughout
+  code, CLI, tests, CI, and docs, and `versions/v1/agm-t/agmt_lite.py` → `agmt.py`.
+  The upstream zip folder name `AGM-T-Lite-V1/` is retained in §2 solely as a
+  historical archive identifier.
 
 No C encoder/decoder logic or wire bytes changed during the layout move; the
 304/304 golden manifest and 336/336 full-run parity checks still apply unchanged.

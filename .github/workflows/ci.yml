@@ -42,7 +42,7 @@ jobs:
       - name: Run unit, safety, and cross-version tests
         run: make test-unit
 
-      - name: Run AGM-T Lite selftest
+      - name: Run AGM-T selftest
         run: make test-agmt
 
       - name: Verify bitstreams against frozen pre-hardening baseline (quick subset)

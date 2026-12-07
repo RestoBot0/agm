@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""AGM-T Lite V1: self-contained native general-purpose file compressor (.agmt).
+"""AGM-T V1: self-contained native general-purpose file compressor (.agmt).
 
 Every frame is produced by AGM's own code (no lzma / zlib / bz2 / brotli).
 The encoder evaluates native candidates and keeps the smallest frame:
@@ -14,10 +14,10 @@ Frames carry a 14-byte big-endian header (>4sBBII: magic, version=1, codec,
 raw_len, crc32). AGM-T V1 has no legacy pre-v1 compatibility (none shipped).
 
 Usage:
-    python3 agmt_lite.py encode INPUT [OUTPUT]
-    python3 agmt_lite.py decode INPUT [OUTPUT]
-    python3 agmt_lite.py info INPUT
-    python3 agmt_lite.py test
+    python3 agmt.py encode INPUT [OUTPUT]
+    python3 agmt.py decode INPUT [OUTPUT]
+    python3 agmt.py info INPUT
+    python3 agmt.py test
 """
 from __future__ import annotations
 
@@ -396,7 +396,7 @@ def main(argv: list[str]) -> int:
         return _selftest()
     if cmd == "encode":
         if len(argv) < 3:
-            print("usage: agmt_lite.py encode INPUT [OUTPUT]")
+            print("usage: agmt.py encode INPUT [OUTPUT]")
             return 2
         dst, n, m = encode_file(Path(argv[2]),
                                 Path(argv[3]) if len(argv) > 3 else None)
@@ -404,7 +404,7 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "decode":
         if len(argv) < 3:
-            print("usage: agmt_lite.py decode INPUT [OUTPUT]")
+            print("usage: agmt.py decode INPUT [OUTPUT]")
             return 2
         try:
             dst, n = decode_file(Path(argv[2]),
@@ -416,7 +416,7 @@ def main(argv: list[str]) -> int:
         return 0
     if cmd == "info":
         if len(argv) < 3:
-            print("usage: agmt_lite.py info INPUT")
+            print("usage: agmt.py info INPUT")
             return 2
         stream = Path(argv[2]).read_bytes()
         if len(stream) < _HEADER.size:

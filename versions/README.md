@@ -5,7 +5,7 @@ no loose source files mixed with nested folders.
 
 | Release | Components | Status |
 |---|---|---|
-| [`v1/`](v1/) | [`unified/`](v1/unified/) (AGM-L V1 `AGML` + AGM-P V1 `AGMP`), [`agm-p/`](v1/agm-p/) (standalone `AGMP`), [`agm-t/`](v1/agm-t/) (AGM-T Lite V1 file compressor) | Stable V1 baseline |
+| [`v1/`](v1/) | [`unified/`](v1/unified/) (AGM-L V1 `AGML` + AGM-P V1 `AGMP`), [`agm-p/`](v1/agm-p/) (standalone `AGMP`), [`agm-t/`](v1/agm-t/) (AGM-T V1 file compressor) | Stable V1 baseline |
 | [`v2/`](v2/) | [`agm-l/`](v2/agm-l/) (AGM-L V2 / AGM-L2, implementation **2.3ex**), [`agm-p/`](v2/agm-p/) (AGM-P V2 / AGM-P2) | **Current published image release (V2)** |
 
 **Versioning note:** `2.3ex` is the development/implementation revision of AGM-L V2

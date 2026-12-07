@@ -1,6 +1,6 @@
 # AGM (Anisotropic Geodesic Manifold) Native Image Codec (`.agm`)
 
-A from-first-principles mathematical image compression codec implemented in pure C99 with a Python SDK & CLI — plus the **AGM-T Lite V1** general-purpose file compressor. Licensed under [MIT](LICENSE).
+A from-first-principles mathematical image compression codec implemented in pure C99 with a Python SDK & CLI — plus the **AGM-T V1** general-purpose file compressor. Licensed under [MIT](LICENSE).
 
 At the heart of AGM are **Four Mathematical Pillars** (below). They are the core engine of **both** generations in this repository: **AGM-L V1** (`AGML`) runs them directly, **AGM-L V2** (product **AGM-L2**, implementation **2.3ex**) embeds that same core inside its tiled, CRC-verified `AGM2` RefTile container, and Pillar IV's wavelet cones power **AGM-P** lossy coding in V1 and V2 alike.
 
@@ -15,7 +15,7 @@ See **[`benchmarks/RESULTS_V2_VS_V1.md`](benchmarks/RESULTS_V2_VS_V1.md)** for t
 |---|---|---|---|
 | **V2** (current) | **AGM-L V2** (AGM-L2, impl **2.3ex**, `AGM2` v2.3) | **AGM-P V2** (**AGM-P2**: `AGP2` / `AGMP` passthrough) | [`versions/v2/agm-l/`](versions/v2/agm-l/), [`versions/v2/agm-p/`](versions/v2/agm-p/) |
 | **V1** | **AGM-L V1** (`AGML`) | **AGM-P V1** (`AGMP`) | [`versions/v1/unified/`](versions/v1/unified/), [`versions/v1/agm-p/`](versions/v1/agm-p/) |
-| **AGM-T Lite V1** | General-purpose **file** compressor (`.agmt`) — not an image format | — | [`versions/v1/agm-t/`](versions/v1/agm-t/) |
+| **AGM-T V1** | General-purpose **file** compressor (`.agmt`) — not an image format | — | [`versions/v1/agm-t/`](versions/v1/agm-t/) |
 
 > **Versioning:** `2.3ex` is the development/implementation revision of AGM-L that
 > **publishes as V2** (AGM-L V2 / AGM-L2). Its container stores format version `2.3`
@@ -174,7 +174,7 @@ Offset  Size      Type       Description
 - **`AGP2` v1 (24-byte big-endian header):** target quality, channels, refinement mode (`0` = RGBA bundle with lossless `AGML` alpha sidecar; `8` = vertical-edge / x-gradient isotonic projection; `9` = horizontal-edge / y-gradient; `0..7` legacy modes decodable), payload lengths, and **CRC-32** checksums.
 - **`AGP2` v2 (17 bytes for RGB):** exact flat-color stream with dimensions, channel sample(s), quality metadata, and **CRC-16**; emitted only when strictly smaller than V1.
 - **`AGL2` (32-byte header):** lossless RGBA bundle of separate `AGML` RGB + `AGML` alpha streams with **CRC-32** checks (decodable by `agm.v2.agm_p`).
-- **`AGMT` v1 (14-byte `>4sBBII` header):** AGM-T Lite V1 general file frame (`magic`, `version=1`, `codec` ∈ {0, 33, 34, 35, 37}, `raw_len`, IEEE **CRC-32**).
+- **`AGMT` v1 (14-byte `>4sBBII` header):** AGM-T V1 general file frame (`magic`, `version=1`, `codec` ∈ {0, 33, 34, 35, 37}, `raw_len`, IEEE **CRC-32**).
 
 ### Compatibility & alpha matrix
 
@@ -185,7 +185,7 @@ Offset  Size      Type       Description
 | `AGP2` v1 / v2 | P2 (edge / RGBA / exact flat color) | Gray, RGB, RGBA | **CRC-32** (v1) / **CRC-16** (v2) | `agm.v2.agm_p` |
 | `AGL2` | P2 lossless RGBA bundle | RGBA | **CRC-32** | `agm.v2.agm_p` |
 | `AGM2` (v2.3) | **AGM-L V2** (`2.3ex`) | Gray, RGB, RGBA | Payload + pixel **CRC-32 / CRC32C** | **`agm.v2.agm_l` only** |
-| `AGMT` (v1) | AGM-T Lite V1 (arbitrary bytes) | n/a | **CRC-32** | `agm.v1.agm_t` |
+| `AGMT` (v1) | AGM-T V1 (arbitrary bytes) | n/a | **CRC-32** | `agm.v1.agm_t` |
 
 **Alpha warning:** V1 image codecs have no alpha channel. Passing RGBA arrays to V1 encodes RGB only (`encode_file` warns when dropping transparency). Use **AGM-L V2** (lossless) or **AGM-P2** `q=1..99` (lossy RGB + lossless alpha) whenever transparency matters.
 
@@ -260,7 +260,7 @@ print(agm_p.get_info(lossy_bytes))
 # 4. AGM V1 unified (Gray/RGB; q=100 -> AGML lossless, 1..99 -> AGMP lossy)
 v1_bytes = agm_v1.encode(img[..., :3] if img.ndim == 3 else img, quality=100)
 
-# 5. AGM-T Lite V1 general file compression (any bytes)
+# 5. AGM-T V1 general file compression (any bytes)
 frame = agm_t.encode(b"arbitrary file bytes")
 assert agm_t.decode(frame) == b"arbitrary file bytes"
 ```
@@ -285,10 +285,10 @@ python3 versions/v2/agm-p/agm_codec.py decode lossy.agm restored.png
 python3 versions/v1/unified/agm_codec.py encode input.png v1.agm --quality 100
 python3 versions/v1/unified/agm_codec.py decode v1.agm restored.png
 
-# AGM-T Lite V1 — general file compression
-python3 versions/v1/agm-t/agmt_lite.py encode archive.tar
-python3 versions/v1/agm-t/agmt_lite.py info archive.tar.agmt
-python3 versions/v1/agm-t/agmt_lite.py decode archive.tar.agmt
+# AGM-T V1 — general file compression
+python3 versions/v1/agm-t/agmt.py encode archive.tar
+python3 versions/v1/agm-t/agmt.py info archive.tar.agmt
+python3 versions/v1/agm-t/agmt.py decode archive.tar.agmt
 ```
 
 ### 4. Pure C99 APIs
@@ -354,7 +354,7 @@ versions/
     README.md                    V1 release overview
     unified/                     Original V1 codec: agm_codec.{c,h,py} (AGML + AGMP), Makefile
     agm-p/                       Standalone AGM-P V1: agm_p.py + AGMP C core + PNG preconditioners
-    agm-t/                       AGM-T Lite V1 general file compressor (.agmt), Makefile, RESULTS_V1.md
+    agm-t/                       AGM-T V1 general file compressor (.agmt), Makefile, RESULTS_V1.md
   v2/
     README.md                    V2 release overview (publishes as V2; AGM-L impl 2.3ex)
     agm-l/                       AGM-L V2 (AGM-L2): AGM2 container, RefTile + zlib, agm_l1_core.{c,h}

@@ -2,7 +2,7 @@
 
 `benchmark_v2_vs_v1.py` compares AGM image formats **V2 vs V1** against PNG-9,
 WebP-Lossless (`exact=True`), JPEG (`optimize=True`), and WebP lossy (`method=6`).
-AGM-T Lite V1 is a general file compressor and is not part of the image benchmark.
+AGM-T V1 is a general file compressor and is not part of the image benchmark.
 
 ## Run
 

@@ -7,7 +7,7 @@ unified : module
 agm_p : module
     Standalone AGM-P V1 lossy codec + PNG preconditioners (byte-identical ``AGMP``).
 agm_t : module
-    AGM-T Lite V1 general-purpose file compressor (``.agmt``).
+    AGM-T V1 general-purpose file compressor (``.agmt``).
 
 ``encode``, ``decode``, ``get_info``, ``encode_file``, and ``decode_file`` delegate
 to :attr:`unified` for convenience.
@@ -22,7 +22,7 @@ from agm._loader import load_component
 _COMPONENTS = {
     "unified": ("agm._components.v1_unified", "versions/v1/unified/agm_codec.py"),
     "agm_p": ("agm._components.v1_agm_p", "versions/v1/agm-p/agm_p.py"),
-    "agm_t": ("agm._components.v1_agm_t", "versions/v1/agm-t/agmt_lite.py"),
+    "agm_t": ("agm._components.v1_agm_t", "versions/v1/agm-t/agmt.py"),
 }
 _DELEGATES = ("encode", "decode", "get_info", "encode_file", "decode_file", "encode_lossless", "encode_lossy")
 

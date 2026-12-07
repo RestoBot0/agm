@@ -23,7 +23,7 @@ a = (np.random.RandomState(1).rand(48, 48, 3) * 255).astype('uint8')
 b = agm_p.decode(agm_p.encode(a, 70)); assert b.shape == a.shape; print('  lossy RGB ok')
 " )
 
-echo "== AGM-T Lite V1 (general file compressor) =="
+echo "== AGM-T V1 (general file compressor) =="
 ( cd "$ROOT/versions/v1/agm-t" && make -s test PYTHON="$PYTHON" )
 
 echo "== AGM-L V2 (implementation 2.3ex) =="

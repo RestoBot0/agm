@@ -45,3 +45,28 @@ def test_release_directories_contain_only_components_and_readme():
         entries = {p.name for p in release.iterdir() if not p.name.startswith(".")}
         expected = {"README.md", "unified", "agm-p", "agm-t"} if release.name == "v1" else {"README.md", "agm-l", "agm-p"}
         assert entries == expected, f"unexpected entries in {release}: {entries ^ expected}"
+
+
+def test_agmt_has_no_transfer_only_lite_nametag():
+    """'Lite' was only used to slim down the transfer zip; product name is AGM-T."""
+    import subprocess
+
+    files = subprocess.check_output(["git", "ls-files"], cwd=ROOT, text=True).splitlines()
+    files += subprocess.check_output(
+        ["git", "ls-files", "--others", "--exclude-standard"], cwd=ROOT, text=True
+    ).splitlines()
+    old_mod = "agmt_" + "lite"
+    needles = (old_mod, "AGM-T " + "Lite", "AGM-T-" + "Lite")
+    historical_citations = ("`AGM-T-" + "Lite-V1/`", "`versions/v1/agm-t/" + old_mod + ".py`")
+    offenders = []
+    for rel in sorted(set(files)):
+        p = ROOT / rel
+        assert old_mod not in rel, f"stale transfer filename: {rel}"
+        if p.suffix not in {".py", ".md", ".sh", ".yml", ".c", ".h"} and p.name != "Makefile":
+            continue
+        for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+            if any(n in line for n in needles):
+                if rel == "PROVENANCE.md" and any(c in line for c in historical_citations):
+                    continue
+                offenders.append(f"{rel}:{lineno}: {line.strip()}")
+    assert not offenders, "Transfer-only 'Lite' nametag remains:\n" + "\n".join(offenders)

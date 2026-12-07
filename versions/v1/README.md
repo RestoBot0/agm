@@ -7,7 +7,7 @@ V1 consists of three self-contained components. Every component has its own dire
 |---|---|---|---|
 | **Unified AGM V1** | [`unified/`](unified/) | `from agm.v1 import unified` (or `from agm import v1`) | Original V1 C99 codec: bit-exact **AGM-L** (`AGML`, `quality=100`) and perceptual wavelet **AGM-P** (`AGMP`, `quality=1..99`) for 8-bit Gray/RGB |
 | **Standalone AGM-P V1** | [`agm-p/`](agm-p/) | `from agm.v1 import agm_p` | Lossy-only `AGMP` codec (byte-identical output to `unified` at q=1..99) plus lattice/manifold PNG scanline preconditioners |
-| **AGM-T Lite V1** | [`agm-t/`](agm-t/) | `from agm.v1 import agm_t` | General-purpose lossless **file** compressor (`.agmt`; stored / BWT+PPM / X34J XML / chunked / AGM-CM) — not an image format |
+| **AGM-T V1** | [`agm-t/`](agm-t/) | `from agm.v1 import agm_t` | General-purpose lossless **file** compressor (`.agmt`; stored / BWT+PPM / X34J XML / chunked / AGM-CM) — not an image format |
 
 ## V1 limits
 

@@ -1,4 +1,4 @@
-"""AGM-T Lite V1 general-purpose file compressor tests (all codecs + malformed frames)."""
+"""AGM-T V1 general-purpose file compressor tests (all codecs + malformed frames)."""
 
 import struct
 

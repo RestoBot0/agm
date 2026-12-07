@@ -1,6 +1,6 @@
 # AGM-T V1 — native-only results (recorded upstream)
 
-> Historical results recorded when AGM-T Lite V1 was finalized upstream (originally
+> Historical results recorded when AGM-T V1 was finalized upstream (originally
 > named `09_V1_FINAL_RESULTS.md`).
 > Paths below such as `src/agm_cm.c` correspond to `versions/v1/agm-t/agm_cm.c` in this
 > repository. Reproducing the Silesia rows requires the Silesia corpus under

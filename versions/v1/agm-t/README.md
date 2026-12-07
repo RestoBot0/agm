@@ -1,6 +1,6 @@
-# AGM-T Lite V1 — native general-purpose file compressor (`.agmt`)
+# AGM-T V1 — native general-purpose file compressor (`.agmt`)
 
-AGM-T Lite V1 is a **general-purpose byte-stream compressor**, not an image format.
+AGM-T V1 is a **general-purpose byte-stream compressor**, not an image format.
 It shipped in `AGMCONTEXT.zip` alongside the AGM image codecs and lives under
 [`versions/v1/`](../README.md) because its frame format is version 1.
 
@@ -12,7 +12,7 @@ required; you only need a C99 compiler (`cc`/`gcc`) for the two native backends.
 
 ```text
 versions/v1/agm-t/
-  agmt_lite.py            frame selector, CLI, and built-in self-test — start here
+  agmt.py                 frame selector, CLI, and built-in self-test — start here
   x34.py                  MTF/RLE, inverse BWT, XML tokenizer + front-coded dict (X34J/X34K)
   backend.py              ctypes binding for Method-D PPM + radix-doubling BWT
   native_method_d_full.c  C99 Method-D PPM range coder + radix-doubling BWT
@@ -31,9 +31,9 @@ make -C versions/v1/agm-t test    # builds both .so libraries with -Werror + run
 python3 -m pytest tests/test_agmt.py
 
 # CLI (from the repository root):
-python3 versions/v1/agm-t/agmt_lite.py encode myfile.bin          # -> myfile.bin.agmt
-python3 versions/v1/agm-t/agmt_lite.py info myfile.bin.agmt       # version, codec, sizes, CRC-32
-python3 versions/v1/agm-t/agmt_lite.py decode myfile.bin.agmt     # -> myfile.bin (refuses to overwrite input)
+python3 versions/v1/agm-t/agmt.py encode myfile.bin     # -> myfile.bin.agmt
+python3 versions/v1/agm-t/agmt.py info myfile.bin.agmt  # version, codec, sizes, CRC-32
+python3 versions/v1/agm-t/agmt.py decode myfile.bin.agmt     # -> myfile.bin (refuses to overwrite input)
 ```
 
 The two `.so` libraries are compiled automatically on first use (and rebuilt when

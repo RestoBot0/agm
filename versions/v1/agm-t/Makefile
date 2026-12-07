@@ -12,7 +12,7 @@ libagm_cm.so: agm_cm.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) -shared $< -o $@
 
 test: all
-	$(PYTHON) agmt_lite.py test
+	$(PYTHON) agmt.py test
 
 clean:
 	rm -f libagmt_md.so libagm_cm.so

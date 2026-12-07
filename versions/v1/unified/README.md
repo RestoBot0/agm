@@ -24,7 +24,7 @@ Keep the unified V1 source files together in `versions/v1/unified/`:
 
 Sibling V1 components live in [`../agm-p/`](../agm-p/) (standalone lossy `AGMP`
 SDK + PNG preconditioners, verified byte-identical to this encoder's lossy mode)
-and [`../agm-t/`](../agm-t/) (AGM-T Lite V1 general file compressor).
+and [`../agm-t/`](../agm-t/) (AGM-T V1 general file compressor).
 
 ## Requirements and setup
 
