@@ -1,8 +1,7 @@
 # AGM-T V1 — native general-purpose file compressor (`.agmt`)
 
 AGM-T V1 is a **general-purpose byte-stream compressor**, not an image format.
-It shipped in `AGMCONTEXT.zip` alongside the AGM image codecs and lives under
-[`versions/v1/`](../README.md) because its frame format is version 1.
+It lives under [`versions/v1/`](../README.md) because its frame format is version 1.
 
 Every frame is produced by AGM's own C99/Python code: **no `lzma`, `zlib`, `bz2`,
 or `brotli`**. No Python packages beyond the standard library (Python 3.10+) are
@@ -20,7 +19,7 @@ versions/v1/agm-t/
   agm_cm.c                C99 bitwise context-mixing coder (logistic mixer + APM/SSE)
   Makefile                -Wall -Wextra -Werror build + selftest
   README.md               this file (usage + format + setup)
-  RESULTS_V1.md           recorded upstream Silesia results and design notes
+  RESULTS_V1.md           Silesia corpus results and codec design notes
 ```
 
 ## Build, test, and use
@@ -31,9 +30,9 @@ make -C versions/v1/agm-t test    # builds both .so libraries with -Werror + run
 python3 -m pytest tests/test_agmt.py
 
 # CLI (from the repository root):
-python3 versions/v1/agm-t/agmt.py encode myfile.bin     # -> myfile.bin.agmt
-python3 versions/v1/agm-t/agmt.py info myfile.bin.agmt  # version, codec, sizes, CRC-32
-python3 versions/v1/agm-t/agmt.py decode myfile.bin.agmt     # -> myfile.bin (refuses to overwrite input)
+python3 versions/v1/agm-t/agmt.py encode myfile.bin         # -> myfile.bin.agmt
+python3 versions/v1/agm-t/agmt.py info myfile.bin.agmt      # version, codec, sizes, CRC-32
+python3 versions/v1/agm-t/agmt.py decode myfile.bin.agmt    # -> myfile.bin (refuses to overwrite input)
 ```
 
 The two `.so` libraries are compiled automatically on first use (and rebuilt when
@@ -66,15 +65,14 @@ the uncompressed bytes). Decoding always verifies both `raw_len` and `crc32`.
 
 AGM-T V1 has no pre-v1 compatibility layer (AGM-T never shipped before V1).
 
-## Hardening in this repository
+## Decoder validation & file safety
 
-See [`PROVENANCE.md`](../../../PROVENANCE.md) §4 for full details:
-
-- Fixed `encode_generic` writing `lim[1]` (256) instead of `lim[2]` (16,384) for
-  limit tag 0; `tag` is now authoritative on decode and draft frames still decode.
-- Validated lengths, BWT primary index, PPM order/limits, and CM parameters before
-  invoking native decoders; malformed frames raise `AgmtError`.
-- Refused in-place file overwrite in `encode_file`/`decode_file`; added `info` CLI.
-- Both C backends compile cleanly under `-Wall -Wextra -Werror`.
-- Helpers load via private module names (`_agm_t_backend`, `_agm_t_cm_backend`,
+- Frame lengths, BWT primary index, PPM order/limits, and CM parameters are checked
+  before calling native decoders; malformed or CRC-mismatched frames raise `AgmtError`.
+  In `BWT1` parts the limit `tag` byte selects the order-2 limit (`16384` for tag 0,
+  `256` for tag 1).
+- `encode_file` / `decode_file` refuse to overwrite their input file in place;
+  `agmt.py info INPUT` prints the frame version, codec, sizes, and CRC-32.
+- Both C backends build under `-Wall -Wextra -Werror`.
+- Helpers load under private module names (`_agm_t_backend`, `_agm_t_cm_backend`,
   `_agm_t_x34`) with no `sys.path` mutation.

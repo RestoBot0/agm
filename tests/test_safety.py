@@ -1,4 +1,4 @@
-"""Decoder/input hardening tests for V1, standalone AGM-P V1, AGM-P2, and AGM-L V2."""
+"""Decoder and input-validation safety tests for V1, standalone AGM-P V1, AGM-P2, and AGM-L V2."""
 
 import ctypes
 

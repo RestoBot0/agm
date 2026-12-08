@@ -47,26 +47,50 @@ def test_release_directories_contain_only_components_and_readme():
         assert entries == expected, f"unexpected entries in {release}: {entries ^ expected}"
 
 
-def test_agmt_has_no_transfer_only_lite_nametag():
-    """'Lite' was only used to slim down the transfer zip; product name is AGM-T."""
+def test_public_tree_has_no_internal_archive_or_local_paths():
+    """Public repo: no root Makefile, no archive source IDs, no local sandbox paths."""
     import subprocess
 
+    assert not (ROOT / "Makefile").exists(), "multi-component make targets live in agm/Makefile"
+    assert (ROOT / "agm" / "Makefile").is_file()
+    for gone in ("PROV" + "ENANCE.md", "scripts", "benchmarks/results/" + "unmodified" + "_baseline"):
+        assert not (ROOT / gone).exists(), f"unexpected internal artifact: {gone}"
+
+    needles = (
+        "PROV" + "ENANCE",
+        "AGM" + "CONTEXT",
+        "AGM-" + "Combined",
+        "Google " + "Drive",
+        "drive." + "google",
+        "12e3" + "mTaM",
+        "0AF7" + "JEF",
+        "f44a" + "2c10",
+        "f204" + "7634",
+        "agmt_" + "lite",
+        "AGM-T " + "Lite",
+        "AGM-T-" + "Lite",
+        "pre-" + "hardening",
+        "unmodified" + "_baseline",
+        "/tmp/" + "agm_",
+        "/home/" + "user",
+        "09_V1_" + "FINAL",
+        "VERIFY_" + "ALL",
+    )
     files = subprocess.check_output(["git", "ls-files"], cwd=ROOT, text=True).splitlines()
     files += subprocess.check_output(
         ["git", "ls-files", "--others", "--exclude-standard"], cwd=ROOT, text=True
     ).splitlines()
-    old_mod = "agmt_" + "lite"
-    needles = (old_mod, "AGM-T " + "Lite", "AGM-T-" + "Lite")
-    historical_citations = ("`AGM-T-" + "Lite-V1/`", "`versions/v1/agm-t/" + old_mod + ".py`")
+    text_suffixes = {".py", ".md", ".sh", ".yml", ".yaml", ".json", ".csv", ".c", ".h", ".txt"}
     offenders = []
     for rel in sorted(set(files)):
         p = ROOT / rel
-        assert old_mod not in rel, f"stale transfer filename: {rel}"
-        if p.suffix not in {".py", ".md", ".sh", ".yml", ".c", ".h"} and p.name != "Makefile":
+        for n in needles:
+            if n.lower() in rel.lower():
+                offenders.append(f"path {rel}: {n!r}")
+        if p.suffix not in text_suffixes and p.name not in {"Makefile", ".gitignore"}:
             continue
         for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
-            if any(n in line for n in needles):
-                if rel == "PROVENANCE.md" and any(c in line for c in historical_citations):
-                    continue
-                offenders.append(f"{rel}:{lineno}: {line.strip()}")
-    assert not offenders, "Transfer-only 'Lite' nametag remains:\n" + "\n".join(offenders)
+            for n in needles:
+                if n.lower() in line.lower():
+                    offenders.append(f"{rel}:{lineno}: matched {n!r}")
+    assert not offenders, "Internal archive IDs or local paths remain:\n" + "\n".join(offenders)

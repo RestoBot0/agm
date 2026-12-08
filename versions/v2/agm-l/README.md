@@ -133,4 +133,3 @@ names. Do not market the release as "v2.3" — call it **AGM-L V2** (implementat
 Python decoder), and payload + pixel CRC-32 checks. Measured V2 vs V1 size and
 speed trade-offs (including when V1 wins on tiny/flat images due to container
 overhead) are in [`benchmarks/RESULTS_V2_VS_V1.md`](../../../benchmarks/RESULTS_V2_VS_V1.md).
-Source provenance and hardening notes are in [`PROVENANCE.md`](../../../PROVENANCE.md).

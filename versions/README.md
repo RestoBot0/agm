@@ -1,7 +1,6 @@
 # AGM Releases (`versions/`)
 
-Each release folder contains **only component subdirectories and a release README** —
-no loose source files mixed with nested folders.
+Each release groups its self-contained components into their own subdirectories.
 
 | Release | Components | Status |
 |---|---|---|
@@ -20,4 +19,4 @@ from agm.v2 import agm_l, agm_p as agm_p2
 ```
 
 See [`benchmarks/RESULTS_V2_VS_V1.md`](../benchmarks/RESULTS_V2_VS_V1.md) for measured
-V2 vs V1 trade-offs and [`PROVENANCE.md`](../PROVENANCE.md) for source hashes and hardening notes.
+V2 vs V1 size, speed, and rate-distortion trade-offs.

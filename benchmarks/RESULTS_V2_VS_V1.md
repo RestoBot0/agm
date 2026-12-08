@@ -2,8 +2,6 @@
 
 *Generated 2026-12-05 16:36:36 UTC by `benchmarks/benchmark_v2_vs_v1.py`.*
 
-> **Hardening parity vs unmodified baseline:** all **336/336** stream & q=1..99 sweep SHA-256 hashes match the pre-hardening `AGMCONTEXT` baseline (`benchmarks/results/unmodified_baseline`) exactly. AGM wall-clock ratios (hardened / unmodified, median [aggregate]): lossless encode **1.016× [1.022×]**, lossless decode **1.021× [1.021×]**; lossy encode **1.015× [1.007×]**, lossy decode **1.019× [1.014×]** (run sequentially on the same idle machine; ±5% is run-to-run noise).
-
 > **Versioning note:** implementation **2.3ex** (`AGM-L2-2.3ex`) is the development revision of AGM-L that publishes as **V2** (`AGM-L V2`, on-disk magic `AGM2`, format version `2.3`). `AGM-P2` (AGM-P V2) uses conservative candidate selection: unless its sparse-edge selector or compact flat-color path wins strictly, it emits the V1 `AGMP` bitstream unchanged.
 
 ## Environment & Methodology

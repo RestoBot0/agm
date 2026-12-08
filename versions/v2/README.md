@@ -23,4 +23,4 @@ in verified, alpha-capable containers with conservative candidate selection.
 - Full V2 vs V1 size/speed/RD tables: [`benchmarks/RESULTS_V2_VS_V1.md`](../../benchmarks/RESULTS_V2_VS_V1.md).
 - Requirements: C99 compiler, `make`, zlib headers (`zlib1g-dev`), optional OpenMP
   (`OPENMP=0` supported and tested).
-- From the repository root: `make build && make test`.
+- From the repository root: `make -C agm build && make -C agm test`.

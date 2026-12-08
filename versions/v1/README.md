@@ -20,7 +20,7 @@ V1 consists of three self-contained components. Every component has its own dire
 
 ## Build & test
 
-From the repository root: `make build`, `make test`, or `sh scripts/verify_all.sh`.
+From the repository root: `make -C agm build` and `make -C agm test`.
 To build just V1 components:
 
 ```sh

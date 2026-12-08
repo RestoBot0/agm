@@ -19,8 +19,8 @@ publishes as **V2** (AGM-L2). This script reports it as "AGM-L V2 (2.3ex)".
 Usage:
     python3 benchmarks/benchmark_v2_vs_v1.py
     python3 benchmarks/benchmark_v2_vs_v1.py --quick                  # fast CI smoke run
-    python3 benchmarks/benchmark_v2_vs_v1.py --source-root /path/to/unmodified/AGM-Combined-2.3ex-repo
-    python3 benchmarks/benchmark_v2_vs_v1.py --check-hashes benchmarks/results/baseline_unmodified.json
+    python3 benchmarks/benchmark_v2_vs_v1.py --source-root /path/to/another/agm-checkout --out-dir /tmp/agm-bench
+    python3 benchmarks/benchmark_v2_vs_v1.py --hashes-only --check-hashes benchmarks/results/baseline_hashes.json
 """
 from __future__ import annotations
 
@@ -778,9 +778,9 @@ def write_markdown_report(
     lines.append("# AGM Image Formats — V2 vs V1 Benchmark Report")
     lines.append("")
     lines.append(f"*Generated {summary['generated_utc']} by `benchmarks/benchmark_v2_vs_v1.py`.*")
-    if summary.get("hardening_parity_md"):
+    if summary.get("comparison_md"):
         lines.append("")
-        lines.extend(summary["hardening_parity_md"])
+        lines.extend(summary["comparison_md"])
     lines.append("")
     lines.append("> **Versioning note:** implementation **2.3ex** (`AGM-L2-2.3ex`) is the development revision of "
                  "AGM-L that publishes as **V2** (`AGM-L V2`, on-disk magic `AGM2`, format version `2.3`). "
@@ -1130,7 +1130,7 @@ def _read_saved_run(out_dir: Path) -> tuple[list[dict[str, Any]], list[dict[str,
     return load_csv("lossless.csv"), load_csv("lossy.csv"), load_csv("rate_distortion.csv"), summary
 
 
-def _hardening_parity_block(
+def _reference_comparison_block(
     lossless: list[dict[str, Any]], lossy: list[dict[str, Any]], summary: dict, baseline_dir: Path
 ) -> list[str]:
     b_ll, b_lossy, _, b_summary = _read_saved_run(baseline_dir)
@@ -1138,7 +1138,7 @@ def _hardening_parity_block(
     ref_h = b_summary.get("stream_hashes") or collect_stream_hashes(b_ll, b_lossy)
     if cur_h != ref_h:
         diff = sorted(k for k in set(cur_h) | set(ref_h) if cur_h.get(k) != ref_h.get(k))
-        raise SystemExit(f"❌ Baseline parity FAILED: {len(diff)} stream-hash keys differ (first: {diff[:5]})")
+        raise SystemExit(f"❌ Reference comparison FAILED: {len(diff)} stream-hash keys differ (first: {diff[:5]})")
 
     def ratio(rows_a: list[dict[str, Any]], rows_b: list[dict[str, Any]], key_fn, field: str) -> tuple[float, float]:
         map_b = {key_fn(r): r[field] for r in rows_b
@@ -1155,9 +1155,9 @@ def _hardening_parity_block(
     lo_e = ratio(lossy, b_lossy, lo_key, "encode_s")
     lo_d = ratio(lossy, b_lossy, lo_key, "decode_s")
     return [
-        f"> **Hardening parity vs unmodified baseline:** all **{len(cur_h)}/{len(ref_h)}** stream & q=1..99 sweep "
-        f"SHA-256 hashes match the pre-hardening `AGMCONTEXT` baseline (`{baseline_dir}`) exactly. "
-        "AGM wall-clock ratios (hardened / unmodified, median [aggregate]): "
+        f"> **Reference-run comparison:** all **{len(cur_h)}/{len(ref_h)}** stream & q=1..99 sweep "
+        f"SHA-256 hashes match `{baseline_dir}` exactly. "
+        "AGM wall-clock ratios (current / reference, median [aggregate]): "
         f"lossless encode **{ll_e[0]:.3f}× [{ll_e[1]:.3f}×]**, lossless decode **{ll_d[0]:.3f}× [{ll_d[1]:.3f}×]**; "
         f"lossy encode **{lo_e[0]:.3f}× [{lo_e[1]:.3f}×]**, lossy decode **{lo_d[0]:.3f}× [{lo_d[1]:.3f}×]** "
         "(run sequentially on the same idle machine; ±5% is run-to-run noise)."
@@ -1173,7 +1173,7 @@ def main() -> int:
     ap.add_argument("--render-from-results", type=Path, default=None, metavar="OUT_DIR",
                     help="Re-render RESULTS_V2_VS_V1.md from an existing OUT_DIR/results/*.csv|json without re-benchmarking")
     ap.add_argument("--compare-baseline", type=Path, default=None, metavar="BASELINE_OUT_DIR",
-                    help="Verify stream_hashes match an unmodified baseline OUT_DIR and add timing-parity note to the report")
+                    help="Verify stream_hashes match a reference OUT_DIR and add a timing comparison to the report")
     ap.add_argument("--repeats", type=int, default=3, help="Timed repetitions (median reported)")
     ap.add_argument("--quick", action="store_true", help="Subset of images & q values for CI smoke testing")
     ap.add_argument("--skip-lossy", action="store_true", help="Only run lossless (fast baseline hash capture)")
@@ -1189,8 +1189,8 @@ def main() -> int:
         src_dir = args.render_from_results
         lossless, lossy, rd, summary = _read_saved_run(src_dir)
         if args.compare_baseline:
-            summary["hardening_parity_md"] = _hardening_parity_block(lossless, lossy, summary, args.compare_baseline)
-        dest = src_dir if src_dir.resolve() != args.out_dir.resolve() else args.out_dir
+            summary["comparison_md"] = _reference_comparison_block(lossless, lossy, summary, args.compare_baseline)
+        dest = args.out_dir
         dest.mkdir(parents=True, exist_ok=True)
         write_markdown_report(dest / "RESULTS_V2_VS_V1.md", lossless, lossy, rd, summary)
         print(f"Re-rendered report -> {dest / 'RESULTS_V2_VS_V1.md'}")
@@ -1234,18 +1234,18 @@ def main() -> int:
                     mismatches.append(k)
         missing = sorted(set(ref) - set(hashes))
         if missing and not args.quick:
-            print(f"❌ BITSTREAM COVERAGE MISMATCH: {len(missing)} baseline keys missing:")
+            print(f"❌ BITSTREAM COVERAGE MISMATCH: {len(missing)} reference keys missing:")
             for k in missing[:10]:
                 print("   ", k)
             return 1
         if missing:
-            print(f"note: --quick checked {checked}/{len(ref)} baseline keys.")
+            print(f"note: --quick checked {checked}/{len(ref)} reference keys.")
         if mismatches or checked == 0:
             print(f"❌ BITSTREAM REGRESSION: {len(mismatches)}/{checked} entries differ:")
             for k in mismatches[:20]:
                 print("   ", k)
             return 1
-        print(f"✅ Bitstream regression check passed: {checked}/{checked} hash entries identical to baseline "
+        print(f"✅ Bitstream regression check passed: {checked}/{checked} hash entries identical to reference "
               f"(lossless + main-q streams + full q=1..99 sweep digests).")
 
     if args.hashes_only or (args.save_hashes and args.skip_lossy):
@@ -1259,7 +1259,6 @@ def main() -> int:
     import PIL
     summary = {
         "generated_utc": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
-        "source_root": str(args.source_root.resolve()),
         "quick": args.quick,
         "repeats": repeats,
         "elapsed_s": round(elapsed, 2),

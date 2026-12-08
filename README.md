@@ -194,9 +194,7 @@ Offset  Size      Type       Description
 ## V2 vs V1 — Measured Benchmark Summary
 
 Full methodology, per-image tables, matched-byte RD curves, and raw CSV/JSON:
-**[`benchmarks/RESULTS_V2_VS_V1.md`](benchmarks/RESULTS_V2_VS_V1.md)**
-(unmodified pre-hardening `AGMCONTEXT` run archived in
-[`benchmarks/results/unmodified_baseline/`](benchmarks/results/unmodified_baseline/)).
+**[`benchmarks/RESULTS_V2_VS_V1.md`](benchmarks/RESULTS_V2_VS_V1.md)**.
 
 16-image corpus (10 real Gray/RGB scikit-image images + RGBA logo + 5 synthetic edge/flat/noise/RGBA cases), 3 timed repetitions after warmup, GCC 12.2 `-O3 -Werror`, 2-CPU Linux x86-64. Positive savings = smaller file.
 
@@ -212,7 +210,7 @@ Full methodology, per-image tables, matched-byte RD curves, and raw CSV/JSON:
 **Honest takeaways:**
 - **AGM-L V2:** use `--codec reftile --tile 512` for best ratio (wins 9/10 real images vs V1, 1.31× faster single-threaded / 1.61× with OpenMP; **+0.67%** across all 14 Gray/RGB images including synthetics). Default `--tile 128` trades ~1.6% ratio for independent-tile parallelism/random access; `zlib` trades ~35% ratio for ~24× faster encoding. V2's raw-storage gate wins on noise (**+3.68%**); its 92-byte minimum container loses to V1's 9-byte header on tiny/near-constant images (`syn_flat` 95 B vs 52 B). On RGBA `logo` (500²), V2 stores all 4 channels in **91,978 B** vs PNG-9's 170,295 B and WebP-LL's 103,674 B.
 - **AGM-P V2:** across all **1,584** corpus encodes (16 images × q=1..99), P2 passes through byte-identical V1 `AGMP` **1,264** times — not a blanket photo RD upgrade. All **23** emitted `AGP2` v1 edge streams held size ≤ V1 and strictly lower MSE (+0.24 to +0.67 dB at q=75/85); flat RGB uses exact 17-byte `AGP2` v2 (vs 44–45 B lossy V1).
-- **Hardening parity:** all **336/336** full-run stream hashes are byte-identical to the unmodified `AGMCONTEXT` baseline; median AGM encode/decode time delta is +1.5–2.1% (run-to-run noise).
+- **Bitstream regression checks:** [`benchmarks/results/baseline_hashes.json`](benchmarks/results/baseline_hashes.json) pins 304 reference stream and q=1..99 sweep hashes so CI fails on any unintended change to encoded bytes.
 
 ---
 
@@ -227,9 +225,8 @@ Requires Python 3.10+, a C99 compiler (`gcc`/`clang`), `make`, and zlib headers
 ```sh
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements-dev.txt
-make build          # all 5 C libraries with -Wall -Wextra -Werror (portable -O3)
-make verify         # scripts/verify_all.sh smoke checks across V1, V2, AGM-T, and `agm` package
-make test           # pytest tests/ + AGM-T selftest + quick golden-hash check
+make -C agm build   # all 5 C libraries with -Wall -Wextra -Werror (portable -O3)
+make -C agm test    # pytest tests/ + AGM-T selftest + quick bitstream hash check
 ```
 
 ### 2. Python SDK (via the `agm` namespace)
@@ -332,8 +329,8 @@ free(pixels_out);
 ### 5. Reproduce benchmarks & verify bitstreams
 
 ```sh
-make benchmark          # ~9 min: full 3-repeat corpus -> benchmarks/RESULTS_V2_VS_V1.md + results/
-make benchmark-quick    # ~1 min smoke run -> benchmarks/output/quick/
+make -C agm benchmark          # ~9 min: full 3-repeat corpus -> benchmarks/RESULTS_V2_VS_V1.md + results/
+make -C agm benchmark-quick    # ~1 min smoke run -> benchmarks/output/quick/
 
 python3 benchmarks/benchmark_v2_vs_v1.py --hashes-only \
     --check-hashes benchmarks/results/baseline_hashes.json
@@ -348,6 +345,7 @@ All tests live under `tests/`; the `agm/` package provides a single Python names
 
 ```text
 agm/                             Python namespace: agm.v1.{unified,agm_p,agm_t}, agm.v2.{agm_l,agm_p} (lazy)
+  Makefile                       Multi-component build / test / benchmark / clean (make -C agm ...)
 versions/
   README.md                      Release index
   v1/
@@ -363,12 +361,9 @@ benchmarks/
   README.md                      Benchmark guide
   benchmark_v2_vs_v1.py          V2-vs-V1 + PNG/WebP/JPEG harness
   RESULTS_V2_VS_V1.md            Full generated report
-  results/                       CSV/JSON results, baseline_hashes.json, unmodified_baseline/
-tests/                           Entire pytest/unittest suite (cross-version, safety, AGM-T, package, agm_l2/)
-scripts/verify_all.sh            One-shot build + smoke verification
-Makefile                         build / test / benchmark / verify / clean
-requirements-dev.txt             Python dependencies
-PROVENANCE.md                    Upstream zip hashes, directory mapping, hardening & layout change log
+  results/                       CSV/JSON results + baseline_hashes.json (CI bitstream regression manifest)
+tests/                           Entire pytest/unittest suite (cross-version, safety, AGM-T, package, docs, agm_l2/)
+requirements-dev.txt             Python dependencies for tests and benchmarks
 ```
 
 ---
@@ -376,7 +371,7 @@ PROVENANCE.md                    Upstream zip hashes, directory mapping, hardeni
 ## Additional Notes
 
 - **PNG scanline preconditioners (experimental):** `compress_universal` (V1 unified, P2) and `compress_png_lattice` / `compress_png_manifold` (standalone `agm-p`) produce standard PNGs with bounded pixel error — separate from native `.agm` streams.
-- **Security & robustness:** C decoders and Python wrappers were hardened during V2 integration (see [`PROVENANCE.md`](PROVENANCE.md)): bounded range-coder reads/writes with truncation rejection, header validation before output-parameter writes, heap allocation in place of width-sized stack VLAs, manifold passthrough fallback on allocation failure, CRC enforcement on V2 containers, and malformed-frame `AgmtError` handling in AGM-T. Both `OPENMP=1` and `OPENMP=0` builds pass the full test suite under `-Werror`, and an ASan+UBSan pass over ~850 valid/truncated/bit-flipped/short-buffer/NULL calls across all 6 C libraries reported zero sanitizer errors. Continuous coverage-guided fuzzing (libFuzzer / OSS-Fuzz) remains a recommended next step before exposing decoders directly to hostile uploads.
+- **Security & robustness:** C decoders validate headers before writing output parameters, bound range-coder reads/writes and reject truncated streams, allocate width-dependent buffers on the heap rather than as stack VLAs, and enforce payload/pixel CRC checks on V2 containers; AGM-T validates frame fields and raises `AgmtError` on malformed input. All six C libraries build under `-Wall -Wextra -Werror` with both `OPENMP=1` and `OPENMP=0`, and `tests/` covers valid, truncated, bit-flipped, short-buffer, and NULL-argument inputs. Continuous coverage-guided fuzzing (libFuzzer / OSS-Fuzz) is still recommended before accepting untrusted uploads.
 
 ---
 

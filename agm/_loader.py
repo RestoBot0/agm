@@ -1,8 +1,8 @@
 """Internal file-path loader for versioned AGM components.
 
-Several releases intentionally keep upstream filenames such as ``agm_codec.py``.
+Each release keeps its own component filenames (for example ``agm_codec.py``).
 Loading each under a unique fully qualified module name keeps ``sys.modules``
-collision-free without renaming upstream files or mutating ``sys.path``.
+collision-free without renaming component files or mutating ``sys.path``.
 """
 
 from __future__ import annotations
