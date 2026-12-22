@@ -1,9 +1,13 @@
-#include "agm_codec.h"
+#include "agm_l1_core.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
+#include "agm_bilateral_lut.h"
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 /* =========================================================================
  * 64-bit Carryless Binary Range Coder with Hierarchical Context Mixing
@@ -41,6 +45,7 @@ typedef struct {
     size_t pos;
     size_t cap;
     int first_byte;
+    int overflow;
 } RangeEnc;
 
 static void rc_enc_init(RangeEnc *rc, uint8_t *buf, size_t cap) {
@@ -52,6 +57,7 @@ static void rc_enc_init(RangeEnc *rc, uint8_t *buf, size_t cap) {
     rc->pos = 0;
     rc->cap = cap;
     rc->first_byte = 1;
+    rc->overflow = 0;
 }
 
 static inline void rc_enc_shift_low(RangeEnc *rc) {
@@ -60,7 +66,11 @@ static inline void rc_enc_shift_low(RangeEnc *rc) {
         uint32_t carry = (uint32_t)(rc->low >> 32);
         do {
             if (!rc->first_byte) {
-                rc->buf[rc->pos++] = (uint8_t)(temp + carry);
+                if (rc->pos < rc->cap) {
+                    rc->buf[rc->pos++] = (uint8_t)(temp + carry);
+                } else {
+                    rc->overflow = 1;
+                }
             } else {
                 rc->first_byte = 0;
             }
@@ -182,6 +192,42 @@ static void entropy_init(EntropyModels *em) {
     for (int i = 0; i < NUM_EXP_FINE; i++)    bimodel_init(&em->exp_f[i]);
     for (int i = 0; i < NUM_MANT_COARSE; i++) bimodel_init(&em->mant_c[i]);
     for (int i = 0; i < NUM_MANT_FINE; i++)   bimodel_init(&em->mant_f[i]);
+}
+static int entropy_prior_config(uint8_t id,uint16_t *zero_p1,uint16_t *small_p1) {
+    static const uint16_t zero_values[8]={32768,30000,27000,24000,21000,18000,15000,12000};
+    if (!zero_p1 || !small_p1 || id>10) return 0;
+    *zero_p1=(id>=8)?24000:zero_values[id];
+    *small_p1=(id>=8)?12000:32768;
+    return 1;
+}
+static inline void bimodel_init_p(BiModel *m,uint16_t p) {
+    m->p_fast=p;
+    m->p_slow=p;
+}
+static void entropy_init_variant(EntropyModels *em,int use_prior,uint8_t prior_id) {
+    if (!use_prior) {
+        entropy_init(em);
+        return;
+    }
+    uint16_t pzero=32768,psmall=32768;
+    (void)entropy_prior_config(prior_id,&pzero,&psmall);
+    for (int i=0;i<NUM_ZERO_COARSE;i++) bimodel_init_p(&em->zero_c[i],pzero);
+    for (int i=0;i<NUM_ZERO_FINE;i++) bimodel_init_p(&em->zero_f[i],pzero);
+    for (int i=0;i<NUM_SIGN_COARSE;i++) bimodel_init(&em->sign_c[i]);
+    for (int i=0;i<NUM_SIGN_FINE;i++) bimodel_init(&em->sign_f[i]);
+    for (int i=0;i<NUM_SMALL_COARSE;i++) bimodel_init_p(&em->small_c[i],psmall);
+    for (int i=0;i<NUM_SMALL_FINE;i++) bimodel_init_p(&em->small_f[i],psmall);
+    for (int i=0;i<NUM_EXP_COARSE;i++) bimodel_init(&em->exp_c[i]);
+    for (int i=0;i<NUM_EXP_FINE;i++) bimodel_init(&em->exp_f[i]);
+    for (int i=0;i<NUM_MANT_COARSE;i++) bimodel_init(&em->mant_c[i]);
+    for (int i=0;i<NUM_MANT_FINE;i++) bimodel_init(&em->mant_f[i]);
+    if (prior_id==9) {
+        for (int ch=0;ch<3;ch++) for (int vb=0;vb<NUM_VAR_BINS;vb++)
+            for (int zs=8;zs<16;zs++) {
+                int idx=(ch*NUM_VAR_BINS+vb)*16+zs;
+                em->zero_f[idx].p_fast=em->zero_f[idx].p_slow=60000;
+            }
+    }
 }
 
 static inline void encode_residual(
@@ -348,11 +394,16 @@ typedef struct {
     double v_global[MAX_FEAT];
     double w_ctx[NUM_RLS_CTX][MAX_FEAT];
     int32_t nl_pos[NL_HASH_SIZE];
+    uint8_t nl_valid[NL_HASH_SIZE / 8];
     int zero_run;
 } ChannelRLS;
 
 static void rls_init(ChannelRLS *rls) {
-    memset(rls, 0, sizeof(ChannelRLS));
+    memset(rls->w_global,0,sizeof(rls->w_global));
+    memset(rls->v_global,0,sizeof(rls->v_global));
+    memset(rls->w_ctx,0,sizeof(rls->w_ctx));
+    memset(rls->nl_valid,0,sizeof(rls->nl_valid));
+    rls->zero_run=0;
     for (int i = 0; i < MAX_FEAT; i++) {
         rls->v_global[i] = 0.02;
     }
@@ -384,13 +435,13 @@ static inline uint32_t nl_hash(int W, int N, int NW, int NE) {
 }
 
 static void agm_predict_pixel(
-    int ch, int w, int h, int x, int y,
+    int ch, int w, int h, int x, int y, int fast_flat,
     const uint8_t *plane_c, const int16_t *err_c,
     const uint8_t *plane_g, const int16_t *err_g,
     const uint8_t *plane_r, const int16_t *err_r,
     ChannelRLS *rls,
     double *out_feat, int *out_nfeat, int *out_rls_ctx,
-    double *out_base, int *out_pred_clamped,
+    double *out_base, double *out_delta, int *out_pred_clamped,
     int *out_var_bin, int *out_zero_state, int *out_sign_ctx
 ) {
     if (x == 0 && y == 0) {
@@ -399,6 +450,7 @@ static void agm_predict_pixel(
         *out_nfeat = 0;
         *out_rls_ctx = 0;
         *out_base = (double)base;
+        *out_delta = 0.0;
         *out_pred_clamped = clamp_i(base, 0, 255);
         *out_var_bin = 32;
         *out_zero_state = 0;
@@ -406,16 +458,72 @@ static void agm_predict_pixel(
         return;
     }
 
-    int W   = (x > 0) ? plane_c[y * w + (x - 1)] : get_px(plane_c, w, h, 0, y - 1);
-    int N   = (y > 0) ? plane_c[(y - 1) * w + x] : W;
-    int NW  = (x > 0 && y > 0) ? plane_c[(y - 1) * w + (x - 1)] : (y > 0 ? N : W);
-    int NE  = (y > 0 && x + 1 < w) ? plane_c[(y - 1) * w + (x + 1)] : N;
-    int WW  = (x > 1) ? plane_c[y * w + (x - 2)] : W;
-    int NN  = (y > 1) ? plane_c[(y - 2) * w + x] : N;
-    int NWW = (x > 1 && y > 0) ? plane_c[(y - 1) * w + (x - 2)] : NW;
-    int NNW = (x > 0 && y > 1) ? plane_c[(y - 2) * w + (x - 1)] : NW;
-    int NNE = (x + 1 < w && y > 1) ? plane_c[(y - 2) * w + (x + 1)] : NE;
-    int NNEE= (x + 2 < w && y > 0) ? plane_c[(y - 1) * w + (x + 2)] : NE;
+    /* Most pixels are strictly interior. A single branch selects direct,
+     * bounds-check-free neighbor loads; the edge path retains v1.0 extensions. */
+    int interior = (x >= 2 && x + 2 < w && y >= 2 && y + 1 < h);
+    int W, N, NW, NE, WW, NN, NWW, NNW, NNE, NNEE;
+    size_t pix_idx = (size_t)y * (size_t)w + (size_t)x;
+    if (interior) {
+        W = plane_c[pix_idx - 1];
+        N = plane_c[pix_idx - (size_t)w];
+        NW = plane_c[pix_idx - (size_t)w - 1];
+        NE = plane_c[pix_idx - (size_t)w + 1];
+        WW = plane_c[pix_idx - 2];
+        NN = plane_c[pix_idx - 2 * (size_t)w];
+        NWW = plane_c[pix_idx - (size_t)w - 2];
+        NNW = plane_c[pix_idx - 2 * (size_t)w - 1];
+        NNE = plane_c[pix_idx - 2 * (size_t)w + 1];
+        NNEE = plane_c[pix_idx - (size_t)w + 2];
+    } else {
+        W   = (x > 0) ? plane_c[y * w + (x - 1)] : get_px(plane_c, w, h, 0, y - 1);
+        N   = (y > 0) ? plane_c[(y - 1) * w + x] : W;
+        NW  = (x > 0 && y > 0) ? plane_c[(y - 1) * w + (x - 1)] : (y > 0 ? N : W);
+        NE  = (y > 0 && x + 1 < w) ? plane_c[(y - 1) * w + (x + 1)] : N;
+        WW  = (x > 1) ? plane_c[y * w + (x - 2)] : W;
+        NN  = (y > 1) ? plane_c[(y - 2) * w + x] : N;
+        NWW = (x > 1 && y > 0) ? plane_c[(y - 1) * w + (x - 2)] : NW;
+        NNW = (x > 0 && y > 1) ? plane_c[(y - 2) * w + (x - 1)] : NW;
+        NNE = (x + 1 < w && y > 1) ? plane_c[(y - 2) * w + (x + 1)] : NE;
+        NNEE = (x + 2 < w && y > 0) ? plane_c[(y - 1) * w + (x + 2)] : NE;
+    }
+
+    /* Cache causal error neighbors once; interior samples need no bounds checks. */
+    int err_w, err_n, err_nw, err_ne, err_ww, err_nn;
+    if (interior) {
+        const int16_t *ec = err_c + pix_idx;
+        err_w = ec[-1]; err_n = ec[-w]; err_nw = ec[-w - 1];
+        err_ne = ec[-w + 1]; err_ww = ec[-2]; err_nn = ec[-2 * w];
+    } else {
+        err_w = (int)get_err(err_c, w, h, x - 1, y);
+        err_n = (int)get_err(err_c, w, h, x, y - 1);
+        err_nw = (int)get_err(err_c, w, h, x - 1, y - 1);
+        err_ne = (int)get_err(err_c, w, h, x + 1, y - 1);
+        err_ww = (int)get_err(err_c, w, h, x - 2, y);
+        err_nn = (int)get_err(err_c, w, h, x, y - 2);
+    }
+    int err_g0 = (ch >= 1) ? (interior ? err_g[pix_idx] : (int)get_err(err_g, w, h, x, y)) : 0;
+    int err_r0 = (ch == 2) ? (interior ? err_r[pix_idx] : (int)get_err(err_r, w, h, x, y)) : 0;
+
+    if (fast_flat && x>0 && y>0 && rls->zero_run>2 &&
+        W==N && N==NW && NW==NE) {
+        int cross_flat=1;
+        if (ch>=1) {
+            int G0=plane_g[pix_idx];
+            int GW=plane_g[pix_idx-1];
+            int GN=plane_g[pix_idx-(size_t)w];
+            cross_flat=(G0==GW && GW==GN);
+        }
+        if (cross_flat) {
+            int zW=(err_w==0), zN=(err_n==0), zNW=(err_nw==0);
+            int sW=(err_w>0)?1:((err_w<0)?2:0);
+            int sN=(err_n>0)?1:((err_n<0)?2:0);
+            *out_nfeat=0; *out_rls_ctx=0; *out_base=(double)W; *out_delta=0.0;
+            *out_pred_clamped=W; *out_var_bin=0;
+            *out_zero_state=8|(zW<<2)|(zN<<1)|zNW;
+            *out_sign_ctx=(sW*3+sN)*2;
+            return;
+        }
+    }
 
     /* 1. Expert E0: Structure-Tensor Geodesic Ray-Traced Predictor */
     double gx1 = W - WW,   gy1 = W - NW;
@@ -460,8 +568,8 @@ static void agm_predict_pixel(
     double P_geo = coherence * p_ray + (1.0 - coherence) * p_iso;
 
     /* 2. Expert E1: Gradient-Adjusted Edge Predictor (GAP) */
-    double dh = fabs(W - WW) + fabs(N - NW) + fabs(N - NE);
-    double dv = fabs(W - NW) + fabs(N - NN) + fabs(NE - NNE);
+    double dh = abs(W - WW) + abs(N - NW) + abs(N - NE);
+    double dv = abs(W - NW) + abs(N - NN) + abs(NE - NNE);
     double P_gap;
     if (dv - dh > 80.0) P_gap = W;
     else if (dh - dv > 80.0) P_gap = N;
@@ -480,7 +588,7 @@ static void agm_predict_pixel(
     double p_bh_xy = W + N - NW;
     double wx_bh = 1.0 / (1.0 + fabs(W - 2.0*NW + NNW) + dh);
     double wy_bh = 1.0 / (1.0 + fabs(N - 2.0*NW + NWW) + dv);
-    double wxy_bh = 1.0 / (1.0 + fabs(W - NW - N + NN));
+    double wxy_bh = 1.0 / (1.0 + abs(W - NW - N + NN));
     double P_biharm = (wx_bh * p_bh_x + wy_bh * p_bh_y + wxy_bh * p_bh_xy) / (wx_bh + wy_bh + wxy_bh);
 
     /* 4. Expert E3: MED Clamped Surface */
@@ -493,7 +601,8 @@ static void agm_predict_pixel(
 
     /* 5. Expert E4: Causal Non-Local Context Match */
     uint32_t h_key = nl_hash(W, N, NW, NE);
-    int match_pos = rls->nl_pos[h_key];
+    int match_pos = (rls->nl_valid[h_key >> 3] & (uint8_t)(1u << (h_key & 7)))
+        ? rls->nl_pos[h_key] : 0;
     double P_nl = P_med;
     if (match_pos > 0) {
         int my = match_pos / w;
@@ -517,50 +626,72 @@ static void agm_predict_pixel(
     int nf = 0;
 
     if (ch >= 1) {
-        int G0   = plane_g[y * w + x];
-        int GW   = (x > 0) ? plane_g[y * w + (x - 1)] : get_px(plane_g, w, h, 0, y - 1);
-        int GN   = (y > 0) ? plane_g[(y - 1) * w + x] : GW;
-        int GNW  = (x > 0 && y > 0) ? plane_g[(y - 1) * w + (x - 1)] : (y > 0 ? GN : GW);
-        int GNE  = (y > 0 && x + 1 < w) ? plane_g[(y - 1) * w + (x + 1)] : GN;
-        int GWW  = (x > 1) ? plane_g[y * w + (x - 2)] : GW;
-        int GNN  = (y > 1) ? plane_g[(y - 2) * w + x] : GN;
-        int GNWW = (x > 1 && y > 0) ? plane_g[(y - 1) * w + (x - 2)] : GNW;
-        int GNNW = (x > 0 && y > 1) ? plane_g[(y - 2) * w + (x - 1)] : GNW;
-        int GNNE = (x + 1 < w && y > 1) ? plane_g[(y - 2) * w + (x + 1)] : GNE;
-        int GNNEE= (x + 2 < w && y > 0) ? plane_g[(y - 1) * w + (x + 2)] : GNE;
-        int GE   = (x + 1 < w) ? plane_g[y * w + (x + 1)] : G0;
-        int GS   = (y + 1 < h) ? plane_g[(y + 1) * w + x] : G0;
+        int G0, GW, GN, GNW, GNE, GWW, GNN, GNWW, GNNW, GNNE, GNNEE, GE, GS;
+        if (interior) {
+            G0 = plane_g[pix_idx]; GW = plane_g[pix_idx - 1];
+            GN = plane_g[pix_idx - (size_t)w]; GNW = plane_g[pix_idx - (size_t)w - 1];
+            GNE = plane_g[pix_idx - (size_t)w + 1]; GWW = plane_g[pix_idx - 2];
+            GNN = plane_g[pix_idx - 2 * (size_t)w]; GNWW = plane_g[pix_idx - (size_t)w - 2];
+            GNNW = plane_g[pix_idx - 2 * (size_t)w - 1]; GNNE = plane_g[pix_idx - 2 * (size_t)w + 1];
+            GNNEE = plane_g[pix_idx - (size_t)w + 2]; GE = plane_g[pix_idx + 1];
+            GS = plane_g[pix_idx + (size_t)w];
+        } else {
+            G0   = plane_g[y * w + x];
+            GW   = (x > 0) ? plane_g[y * w + (x - 1)] : get_px(plane_g, w, h, 0, y - 1);
+            GN   = (y > 0) ? plane_g[(y - 1) * w + x] : GW;
+            GNW  = (x > 0 && y > 0) ? plane_g[(y - 1) * w + (x - 1)] : (y > 0 ? GN : GW);
+            GNE  = (y > 0 && x + 1 < w) ? plane_g[(y - 1) * w + (x + 1)] : GN;
+            GWW  = (x > 1) ? plane_g[y * w + (x - 2)] : GW;
+            GNN  = (y > 1) ? plane_g[(y - 2) * w + x] : GN;
+            GNWW = (x > 1 && y > 0) ? plane_g[(y - 1) * w + (x - 2)] : GNW;
+            GNNW = (x > 0 && y > 1) ? plane_g[(y - 2) * w + (x - 1)] : GNW;
+            GNNE = (x + 1 < w && y > 1) ? plane_g[(y - 2) * w + (x + 1)] : GNE;
+            GNNEE= (x + 2 < w && y > 0) ? plane_g[(y - 1) * w + (x + 2)] : GNE;
+            GE   = (x + 1 < w) ? plane_g[y * w + (x + 1)] : G0;
+            GS   = (y + 1 < h) ? plane_g[(y + 1) * w + x] : G0;
+        }
 
         int nb_c[10] = {W, N, NW, NE, WW, NN, NWW, NNW, NNE, NNEE};
         int nb_g[10] = {GW, GN, GNW, GNE, GWW, GNN, GNWW, GNNW, GNNE, GNNEE};
-        double spatial_w[10] = {1.0, 1.0, 0.65, 0.65, 0.35, 0.35, 0.25, 0.25, 0.25, 0.20};
+        static const uint8_t spatial_idx[10] = {0, 0, 1, 1, 2, 2, 3, 3, 3, 4};
 
         double sum_w_tight = 1e-9, sum_d_tight = 0.0;
         double sum_w_wide  = 1e-9, sum_d_wide  = 0.0;
 
-        int R0   = (ch == 2) ? plane_r[y * w + x] : 0;
-        int RW   = (ch == 2) ? ((x > 0) ? plane_r[y * w + (x - 1)] : get_px(plane_r, w, h, 0, y - 1)) : 0;
-        int RN   = (ch == 2) ? ((y > 0) ? plane_r[(y - 1) * w + x] : RW) : 0;
-        int RNW  = (ch == 2) ? ((x > 0 && y > 0) ? plane_r[(y - 1) * w + (x - 1)] : (y > 0 ? RN : RW)) : 0;
-        int RNE  = (ch == 2) ? ((y > 0 && x + 1 < w) ? plane_r[(y - 1) * w + (x + 1)] : RN) : 0;
-        int RWW  = (ch == 2) ? ((x > 1) ? plane_r[y * w + (x - 2)] : RW) : 0;
-        int RNN  = (ch == 2) ? ((y > 1) ? plane_r[(y - 2) * w + x] : RN) : 0;
-        int RNWW = (ch == 2) ? ((x > 1 && y > 0) ? plane_r[(y - 1) * w + (x - 2)] : RNW) : 0;
-        int RNNW = (ch == 2) ? ((x > 0 && y > 1) ? plane_r[(y - 2) * w + (x - 1)] : RNW) : 0;
-        int RNNE = (ch == 2) ? ((x + 1 < w && y > 1) ? plane_r[(y - 2) * w + (x + 1)] : RNE) : 0;
-        int RNNEE= (ch == 2) ? ((x + 2 < w && y > 0) ? plane_r[(y - 1) * w + (x + 2)] : RNE) : 0;
+        int R0=0, RW=0, RN=0, RNW=0, RNE=0, RWW=0, RNN=0, RNWW=0, RNNW=0, RNNE=0, RNNEE=0;
+        if (ch == 2) {
+            if (interior) {
+                R0 = plane_r[pix_idx]; RW = plane_r[pix_idx - 1];
+                RN = plane_r[pix_idx - (size_t)w]; RNW = plane_r[pix_idx - (size_t)w - 1];
+                RNE = plane_r[pix_idx - (size_t)w + 1]; RWW = plane_r[pix_idx - 2];
+                RNN = plane_r[pix_idx - 2 * (size_t)w]; RNWW = plane_r[pix_idx - (size_t)w - 2];
+                RNNW = plane_r[pix_idx - 2 * (size_t)w - 1]; RNNE = plane_r[pix_idx - 2 * (size_t)w + 1];
+                RNNEE = plane_r[pix_idx - (size_t)w + 2];
+            } else {
+                R0   = plane_r[y * w + x];
+                RW   = (x > 0) ? plane_r[y * w + (x - 1)] : get_px(plane_r, w, h, 0, y - 1);
+                RN   = (y > 0) ? plane_r[(y - 1) * w + x] : RW;
+                RNW  = (x > 0 && y > 0) ? plane_r[(y - 1) * w + (x - 1)] : (y > 0 ? RN : RW);
+                RNE  = (y > 0 && x + 1 < w) ? plane_r[(y - 1) * w + (x + 1)] : RN;
+                RWW  = (x > 1) ? plane_r[y * w + (x - 2)] : RW;
+                RNN  = (y > 1) ? plane_r[(y - 2) * w + x] : RN;
+                RNWW = (x > 1 && y > 0) ? plane_r[(y - 1) * w + (x - 2)] : RNW;
+                RNNW = (x > 0 && y > 1) ? plane_r[(y - 2) * w + (x - 1)] : RNW;
+                RNNE = (x + 1 < w && y > 1) ? plane_r[(y - 2) * w + (x + 1)] : RNE;
+                RNNEE= (x + 2 < w && y > 0) ? plane_r[(y - 1) * w + (x + 2)] : RNE;
+            }
+        }
         int nb_r[10] = {RW, RN, RNW, RNE, RWW, RNN, RNWW, RNNW, RNNE, RNNEE};
 
         double sum_w_r = 1e-9, sum_d_r = 0.0;
         double sum_w_r_wide = 1e-9, sum_d_r_wide = 0.0;
 
         for (int k = 0; k < 10; k++) {
-            double dg = fabs((double)(G0 - nb_g[k]));
-            if (ch == 2) {
-                dg = 0.5 * (dg + fabs((double)(R0 - nb_r[k])));
-            }
-            double wt = spatial_w[k] / (1.0 + (dg / 3.0) * (dg / 3.0));
-            double ww = spatial_w[k] / (1.0 + (dg / 14.0) * (dg / 14.0));
+            int dg2 = abs(G0 - nb_g[k]);
+            if (ch == 2) dg2 += abs(R0 - nb_r[k]);
+            else dg2 *= 2;
+            double wt = agm_bilateral_tight[spatial_idx[k]][dg2];
+            double ww = agm_bilateral_wide[spatial_idx[k]][dg2];
             sum_w_tight += wt;
             sum_d_tight += wt * (nb_c[k] - nb_g[k]);
             sum_w_wide  += ww;
@@ -605,13 +736,13 @@ static void agm_predict_pixel(
         out_feat[nf++] = (G0 + dN       - base) / 64.0;
         out_feat[nf++] = (dW - dWW)             / 64.0;
         out_feat[nf++] = (dN - dNN)             / 64.0;
-        out_feat[nf++] = get_err(err_g, w, h, x, y) / 64.0;
+        out_feat[nf++] = (double)err_g0 / 64.0;
         out_feat[nf++] = (2.0 * G0 - GW - GE) / 64.0;
         out_feat[nf++] = (2.0 * G0 - GN - GS) / 64.0;
         out_feat[nf++] = (G0 - GW) / 64.0;
         out_feat[nf++] = (G0 - GN) / 64.0;
-        out_feat[nf++] = get_err(err_c, w, h, x - 1, y) / 64.0;
-        out_feat[nf++] = get_err(err_c, w, h, x, y - 1) / 64.0;
+        out_feat[nf++] = (double)err_w / 64.0;
+        out_feat[nf++] = (double)err_n / 64.0;
         if (ch == 2) {
             int RE = (x + 1 < w) ? plane_r[y * w + (x + 1)] : R0;
             int RS = (y + 1 < h) ? plane_r[(y + 1) * w + x] : R0;
@@ -619,7 +750,7 @@ static void agm_predict_pixel(
             double P_bilat_r_wide = R0 + sum_d_r_wide / sum_w_r_wide;
             out_feat[nf++] = (P_bilat_r - base) / 64.0;
             out_feat[nf++] = (P_bilat_r_wide - base) / 64.0;
-            out_feat[nf++] = get_err(err_r, w, h, x, y) / 64.0;
+            out_feat[nf++] = (double)err_r0 / 64.0;
             out_feat[nf++] = (2.0 * R0 - RW - RE) / 64.0;
             out_feat[nf++] = (2.0 * R0 - RN - RS) / 64.0;
             out_feat[nf++] = (R0 - G0 - (RW - GW)) / 64.0;
@@ -640,10 +771,10 @@ static void agm_predict_pixel(
         out_feat[nf++] = (NWW - NW)        / 64.0;
         out_feat[nf++] = (NNW - NW)        / 64.0;
         out_feat[nf++] = (NNE - NE)        / 64.0;
-        out_feat[nf++] = get_err(err_c, w, h, x - 1, y) / 64.0;
-        out_feat[nf++] = get_err(err_c, w, h, x, y - 1) / 64.0;
-        out_feat[nf++] = get_err(err_c, w, h, x - 1, y - 1) / 64.0;
-        out_feat[nf++] = get_err(err_c, w, h, x + 1, y - 1) / 64.0;
+        out_feat[nf++] = (double)err_w / 64.0;
+        out_feat[nf++] = (double)err_n / 64.0;
+        out_feat[nf++] = (double)err_nw / 64.0;
+        out_feat[nf++] = (double)err_ne / 64.0;
     }
 
     int dir_bin = 0;
@@ -663,6 +794,7 @@ static void agm_predict_pixel(
     for (int i = 0; i < nf; i++) {
         delta += (rls->w_global[i] + rls->w_ctx[rls_ctx][i]) * out_feat[i];
     }
+    *out_delta = delta;
     double cont_pred = base + delta * 64.0;
     int pred_int = (int)floor(cont_pred + 0.5);
     if (W == N && N == NW && NW == NE) {
@@ -677,19 +809,19 @@ static void agm_predict_pixel(
     }
     pred_int = clamp_i(pred_int, 0, 255);
 
-    double eW   = fabs(get_err(err_c, w, h, x - 1, y));
-    double eN   = fabs(get_err(err_c, w, h, x, y - 1));
-    double eNW  = fabs(get_err(err_c, w, h, x - 1, y - 1));
-    double eNE  = fabs(get_err(err_c, w, h, x + 1, y - 1));
-    double eWW  = fabs(get_err(err_c, w, h, x - 2, y));
-    double eNN  = fabs(get_err(err_c, w, h, x, y - 2));
+    double eW   = fabs((double)err_w);
+    double eN   = fabs((double)err_n);
+    double eNW  = fabs((double)err_nw);
+    double eNE  = fabs((double)err_ne);
+    double eWW  = fabs((double)err_ww);
+    double eNN  = fabs((double)err_nn);
 
     double local_err = 2.2 * eW + 2.2 * eN + 1.1 * eNW + 1.1 * eNE + 0.5 * (eWW + eNN);
     double cross_act = 0.0;
     if (ch == 1) {
-        cross_act = 2.5 * fabs(get_err(err_g, w, h, x, y));
+        cross_act = 2.5 * fabs((double)err_g0);
     } else if (ch == 2) {
-        cross_act = 1.4 * fabs(get_err(err_g, w, h, x, y)) + 2.2 * fabs(get_err(err_r, w, h, x, y));
+        cross_act = 1.4 * fabs((double)err_g0) + 2.2 * fabs((double)err_r0);
     }
     double sigma_est = (local_err / 7.1) + 0.035 * (dh + dv) + 0.35 * cross_act;
     int var_bin = (int)(8.4 * log2(1.0 + sigma_est));
@@ -701,8 +833,8 @@ static void agm_predict_pixel(
     int is_flat = (W == N && N == NW && NW == NE && rls->zero_run > 2);
     int zero_state = (is_flat << 3) | (zW << 2) | (zN << 1) | zNW;
 
-    int raw_eW = (int)get_err(err_c, w, h, x - 1, y);
-    int raw_eN = (int)get_err(err_c, w, h, x, y - 1);
+    int raw_eW = err_w;
+    int raw_eN = err_n;
     int sW = (raw_eW > 0) ? 1 : ((raw_eW < 0) ? 2 : 0);
     int sN = (raw_eN > 0) ? 1 : ((raw_eN < 0) ? 2 : 0);
     int frac_pos = (cont_pred > (double)pred_int) ? 1 : 0;
@@ -723,8 +855,9 @@ static void agm_update_pixel(
     const uint8_t *plane_c,
     int16_t *err_c,
     ChannelRLS *rls,
-    const double *feat, int nfeat, int rls_ctx
+    const double *feat, int nfeat, int rls_ctx, double pred_norm
 ) {
+    (void)h;
     int err_int = (int)val - pred_clamped;
     err_c[y * w + x] = (int16_t)err_int;
     if (err_int == 0) rls->zero_run++;
@@ -732,16 +865,20 @@ static void agm_update_pixel(
 
     if (nfeat > 0) {
         double target_norm = ((double)val - base) / 64.0;
-        double pred_norm = 0.0;
         double precond_norm = 0.25;
+        /* v_global is unchanged during the weight-update pass: cache each
+         * square root once, preserving the exact original operations/values. */
+        double v_sqrt[MAX_FEAT];
         for (int i = 0; i < nfeat; i++) {
-            pred_norm += (rls->w_global[i] + rls->w_ctx[rls_ctx][i]) * feat[i];
             rls->v_global[i] = 0.992 * rls->v_global[i] + 0.008 * (feat[i] * feat[i] + 1e-5);
-            precond_norm += (feat[i] * feat[i]) / sqrt(rls->v_global[i]);
+            v_sqrt[i] = sqrt(rls->v_global[i]);
+        }
+        for (int i = 0; i < nfeat; i++) {
+            precond_norm += (feat[i] * feat[i]) / v_sqrt[i];
         }
         double err_norm = target_norm - pred_norm;
         for (int i = 0; i < nfeat; i++) {
-            double g_step = (feat[i] / sqrt(rls->v_global[i])) / precond_norm;
+            double g_step = (feat[i] / v_sqrt[i]) / precond_norm;
             rls->w_global[i] += 0.025 * err_norm * g_step;
             rls->w_ctx[rls_ctx][i] += 0.045 * err_norm * g_step;
             if (rls->w_global[i] > 2.5) rls->w_global[i] = 2.5;
@@ -755,134 +892,342 @@ static void agm_update_pixel(
         int N  = plane_c[(y - 1) * w + x];
         int NW = plane_c[(y - 1) * w + (x - 1)];
         int NE = plane_c[(y - 1) * w + (x + 1)];
-        rls->nl_pos[nl_hash(W, N, NW, NE)] = y * w + x;
+        uint32_t key=nl_hash(W,N,NW,NE);
+        rls->nl_pos[key]=y*w+x;
+        rls->nl_valid[key >> 3] |= (uint8_t)(1u << (key & 7));
     }
 }
 
-size_t agm_encode_lossless(const uint8_t *img, int w, int h, int channels, uint8_t *out_buf, size_t out_cap) {
-    out_buf[0] = 'A'; out_buf[1] = 'G'; out_buf[2] = 'M'; out_buf[3] = 'L';
-    out_buf[4] = (w >> 8) & 0xFF; out_buf[5] = w & 0xFF;
-    out_buf[6] = (h >> 8) & 0xFF; out_buf[7] = h & 0xFF;
-    out_buf[8] = (uint8_t)channels;
+typedef struct {
+    int w, h, decode, threads;
+    uint8_t *planes[3];
+    int16_t *errs[3];
+    EntropyModels *em;
+    uint8_t *stream[3];
+    size_t stream_cap[3], stream_len[3];
+    volatile int row_done[3];
+    int failed[3];
+} ChannelWavefront;
 
-    RangeEnc rc;
-    rc_enc_init(&rc, out_buf + 9, out_cap - 9);
-    EntropyModels *em = malloc(sizeof(EntropyModels));
-    entropy_init(em);
-
-    size_t npix = (size_t)w * (size_t)h;
-    uint8_t *planes[3] = {NULL, NULL, NULL};
-    int16_t *errs[3]   = {NULL, NULL, NULL};
-    for (int c = 0; c < channels; c++) {
-        planes[c] = malloc(npix);
-        errs[c]   = calloc(npix, sizeof(int16_t));
-    }
-    if (channels == 1) {
-        memcpy(planes[0], img, npix);
-    } else {
-        for (size_t i = 0; i < npix; i++) {
-            planes[0][i] = img[3 * i + 1]; /* G */
-            planes[1][i] = img[3 * i + 0]; /* R */
-            planes[2][i] = img[3 * i + 2]; /* B */
-        }
-    }
-
-    ChannelRLS *rls = malloc(sizeof(ChannelRLS));
-    double feat[MAX_FEAT];
-
-    for (int c = 0; c < channels; c++) {
-        rls_init(rls);
-        for (int y = 0; y < h; y++) {
-            for (int x = 0; x < w; x++) {
-                int nfeat, rls_ctx, pred_clamped, var_bin, zero_state, sign_ctx;
-                double base;
-                agm_predict_pixel(
-                    c, w, h, x, y,
-                    planes[c], errs[c],
-                    planes[0], errs[0],
-                    planes[1], errs[1],
-                    rls, feat, &nfeat, &rls_ctx, &base, &pred_clamped,
-                    &var_bin, &zero_state, &sign_ctx
-                );
-                uint8_t val = planes[c][y * w + x];
-                encode_residual(&rc, em, c, var_bin, zero_state, sign_ctx, val, pred_clamped);
-                agm_update_pixel(w, h, x, y, val, pred_clamped, base, planes[c], errs[c], rls, feat, nfeat, rls_ctx);
-            }
-        }
-    }
-
-    size_t body_sz = rc_enc_finish(&rc);
-    for (int c = 0; c < channels; c++) {
-        free(planes[c]);
-        free(errs[c]);
-    }
-    free(rls);
-    free(em);
-    return 9 + body_sz;
+static uint32_t wf_read_be32(const uint8_t *p) {
+    return ((uint32_t)p[0]<<24)|((uint32_t)p[1]<<16)|((uint32_t)p[2]<<8)|p[3];
 }
-
-int agm_decode_lossless(const uint8_t *in_buf, size_t in_len, uint8_t *out_img) {
-    if (in_len < 9 || in_buf[0] != 'A' || in_buf[1] != 'G' || in_buf[2] != 'M' || in_buf[3] != 'L') return -1;
-    int w = ((int)in_buf[4] << 8) | in_buf[5];
-    int h = ((int)in_buf[6] << 8) | in_buf[7];
-    int channels = in_buf[8];
-
-    RangeDec rc;
-    rc_dec_init(&rc, in_buf + 9, in_len - 9);
-    EntropyModels *em = malloc(sizeof(EntropyModels));
-    entropy_init(em);
-
-    size_t npix = (size_t)w * (size_t)h;
-    uint8_t *planes[3] = {NULL, NULL, NULL};
-    int16_t *errs[3]   = {NULL, NULL, NULL};
-    for (int c = 0; c < channels; c++) {
-        planes[c] = calloc(npix, 1);
-        errs[c]   = calloc(npix, sizeof(int16_t));
-    }
-
-    ChannelRLS *rls = malloc(sizeof(ChannelRLS));
+static void wf_write_be32(uint8_t *p,uint32_t v) {
+    p[0]=(uint8_t)(v>>24); p[1]=(uint8_t)(v>>16); p[2]=(uint8_t)(v>>8); p[3]=(uint8_t)v;
+}
+static void wavefront_process_channel(ChannelWavefront *s,int ch,int parallel) {
+    ChannelRLS rls;
+    RangeEnc rc_enc;
+    RangeDec rc_dec;
     double feat[MAX_FEAT];
-
-    for (int c = 0; c < channels; c++) {
-        rls_init(rls);
-        for (int y = 0; y < h; y++) {
-            for (int x = 0; x < w; x++) {
-                int nfeat, rls_ctx, pred_clamped, var_bin, zero_state, sign_ctx;
-                double base;
-                agm_predict_pixel(
-                    c, w, h, x, y,
-                    planes[c], errs[c],
-                    planes[0], errs[0],
-                    planes[1], errs[1],
-                    rls, feat, &nfeat, &rls_ctx, &base, &pred_clamped,
-                    &var_bin, &zero_state, &sign_ctx
-                );
-                int val = decode_residual(&rc, em, c, var_bin, zero_state, sign_ctx, pred_clamped);
-                planes[c][y * w + x] = (uint8_t)val;
-                agm_update_pixel(w, h, x, y, (uint8_t)val, pred_clamped, base, planes[c], errs[c], rls, feat, nfeat, rls_ctx);
+    rls_init(&rls);
+    if (s->decode) rc_dec_init(&rc_dec,s->stream[ch],s->stream_len[ch]);
+    else rc_enc_init(&rc_enc,s->stream[ch],s->stream_cap[ch]);
+    for (int y=0;y<s->h;y++) {
+        if (parallel && ch>0) {
+            int need=(y+1<s->h)?y+1:s->h-1;
+            int ready;
+            do {
+#ifdef _OPENMP
+#pragma omp flush
+#endif
+                ready=s->row_done[ch-1];
+            } while (ready<need);
+        }
+        for (int x=0;x<s->w;x++) {
+            int nfeat,rls_ctx,pred_clamped,var_bin,zero_state,sign_ctx;
+            double base,pred_norm;
+            size_t idx=(size_t)y*(size_t)s->w+(size_t)x;
+            agm_predict_pixel(ch,s->w,s->h,x,y,0,s->planes[ch],s->errs[ch],
+                s->planes[0],s->errs[0],s->planes[1],s->errs[1],&rls,feat,
+                &nfeat,&rls_ctx,&base,&pred_norm,&pred_clamped,
+                &var_bin,&zero_state,&sign_ctx);
+            uint8_t val;
+            if (s->decode) {
+                val=(uint8_t)decode_residual(&rc_dec,s->em,ch,var_bin,zero_state,sign_ctx,pred_clamped);
+                s->planes[ch][idx]=val;
+            } else {
+                val=s->planes[ch][idx];
+                encode_residual(&rc_enc,s->em,ch,var_bin,zero_state,sign_ctx,val,pred_clamped);
+            }
+            agm_update_pixel(s->w,s->h,x,y,val,pred_clamped,base,
+                s->planes[ch],s->errs[ch],&rls,feat,nfeat,rls_ctx,pred_norm);
+        }
+        if (parallel) {
+            s->row_done[ch]=y;
+#ifdef _OPENMP
+#pragma omp flush
+#endif
+        }
+    }
+    if (!s->decode) {
+        s->stream_len[ch]=rc_enc_finish(&rc_enc);
+        s->failed[ch]=rc_enc.overflow;
+    }
+}
+static void wavefront_run(ChannelWavefront *s) {
+    for (int c=0;c<3;c++) s->row_done[c]=-1;
+#ifdef _OPENMP
+    if (s->threads>=2) {
+        int requested=s->threads>=3?3:2, team=1;
+#pragma omp parallel num_threads(requested) shared(team,s)
+        {
+#pragma omp single
+            team=omp_get_num_threads();
+            int tid=omp_get_thread_num();
+            if (team>=3) {
+                wavefront_process_channel(s,tid,1);
+            } else if (team==2) {
+                if (tid==0) {
+                    wavefront_process_channel(s,0,1);
+                    wavefront_process_channel(s,2,1);
+                } else {
+                    wavefront_process_channel(s,1,1);
+                }
+            } else if (tid==0) {
+                for (int c=0;c<3;c++) wavefront_process_channel(s,c,0);
             }
         }
-    }
-
-    if (channels == 1) {
-        memcpy(out_img, planes[0], npix);
     } else {
-        for (size_t i = 0; i < npix; i++) {
-            out_img[3 * i + 1] = planes[0][i];
-            out_img[3 * i + 0] = planes[1][i];
-            out_img[3 * i + 2] = planes[2][i];
-        }
+        for (int c=0;c<3;c++) wavefront_process_channel(s,c,0);
     }
-
-    for (int c = 0; c < channels; c++) {
-        free(planes[c]);
-        free(errs[c]);
+#else
+    for (int c=0;c<3;c++) wavefront_process_channel(s,c,0);
+#endif
+}
+static size_t agm_encode_lossless_wavefront(const uint8_t *img,int w,int h,
+        uint8_t *out_buf,size_t out_cap,int threads) {
+    if (!img || !out_buf || w<=0 || w>65535 || h<=0 || h>65535) return 0;
+    size_t npix=(size_t)w*(size_t)h;
+    if (npix>SIZE_MAX/sizeof(int16_t) || npix>(SIZE_MAX-64u)/2u) return 0;
+    const size_t header=18u, stream_cap=npix*2u+64u;
+    if (out_cap<header+12u) return 0;
+    ChannelWavefront s; memset(&s,0,sizeof(s));
+    s.w=w; s.h=h; s.decode=0; s.threads=threads>0?threads:3;
+    s.em=(EntropyModels*)malloc(sizeof(*s.em));
+    if (!s.em) return 0;
+    entropy_init_variant(s.em,1,10);
+    for (int c=0;c<3;c++) {
+        s.planes[c]=(uint8_t*)malloc(npix);
+        s.errs[c]=(int16_t*)calloc(npix,sizeof(int16_t));
+        s.stream[c]=(uint8_t*)malloc(stream_cap);
+        s.stream_cap[c]=stream_cap;
+        if (!s.planes[c] || !s.errs[c] || !s.stream[c]) goto wf_encode_cleanup;
     }
-    free(rls);
-    free(em);
+    for (size_t i=0;i<npix;i++) {
+        s.planes[0][i]=img[3*i+1];
+        s.planes[1][i]=img[3*i+0];
+        s.planes[2][i]=img[3*i+2];
+    }
+    wavefront_run(&s);
+    if (s.failed[0] || s.failed[1] || s.failed[2] ||
+        s.stream_len[0]>UINT32_MAX || s.stream_len[1]>UINT32_MAX ||
+        s.stream_len[0]>SIZE_MAX-header || s.stream_len[1]>SIZE_MAX-header-s.stream_len[0] ||
+        s.stream_len[2]>SIZE_MAX-header-s.stream_len[0]-s.stream_len[1]) goto wf_encode_cleanup;
+    size_t total=header+s.stream_len[0]+s.stream_len[1]+s.stream_len[2];
+    if (total>out_cap) goto wf_encode_cleanup;
+    out_buf[0]='A'; out_buf[1]='G'; out_buf[2]='M'; out_buf[3]='S';
+    out_buf[4]=(uint8_t)(w>>8); out_buf[5]=(uint8_t)w;
+    out_buf[6]=(uint8_t)(h>>8); out_buf[7]=(uint8_t)h;
+    out_buf[8]=3; out_buf[9]=10;
+    wf_write_be32(out_buf+10,(uint32_t)s.stream_len[0]);
+    wf_write_be32(out_buf+14,(uint32_t)s.stream_len[1]);
+    memcpy(out_buf+header,s.stream[0],s.stream_len[0]);
+    memcpy(out_buf+header+s.stream_len[0],s.stream[1],s.stream_len[1]);
+    memcpy(out_buf+header+s.stream_len[0]+s.stream_len[1],s.stream[2],s.stream_len[2]);
+    for (int c=0;c<3;c++) { free(s.planes[c]); free(s.errs[c]); free(s.stream[c]); }
+    free(s.em);
+    return total;
+wf_encode_cleanup:
+    for (int c=0;c<3;c++) { free(s.planes[c]); free(s.errs[c]); free(s.stream[c]); }
+    free(s.em);
     return 0;
 }
+static int agm_decode_lossless_wavefront(const uint8_t *in_buf,size_t in_len,
+        uint8_t *out_img,int w,int h,int threads) {
+    const size_t header=18u;
+    if (!in_buf || !out_img || in_len<header+12u || in_buf[8]!=3 || in_buf[9]!=10) return -1;
+    size_t len0=wf_read_be32(in_buf+10),len1=wf_read_be32(in_buf+14);
+    if (len0<4 || len1<4 || len0>in_len-header || len1>in_len-header-len0) return -1;
+    size_t len2=in_len-header-len0-len1;
+    if (len2<4) return -1;
+    size_t npix=(size_t)w*(size_t)h;
+    if (npix>SIZE_MAX/sizeof(int16_t)) return -1;
+    ChannelWavefront s; memset(&s,0,sizeof(s));
+    s.w=w; s.h=h; s.decode=1; s.threads=threads>0?threads:3;
+    s.em=(EntropyModels*)malloc(sizeof(*s.em));
+    if (!s.em) return -1;
+    entropy_init_variant(s.em,1,10);
+    size_t offsets[3]={header,header+len0,header+len0+len1};
+    s.stream_len[0]=len0; s.stream_len[1]=len1; s.stream_len[2]=len2;
+    for (int c=0;c<3;c++) {
+        s.planes[c]=(uint8_t*)calloc(npix,1);
+        s.errs[c]=(int16_t*)calloc(npix,sizeof(int16_t));
+        s.stream[c]=(uint8_t*)(in_buf+offsets[c]);
+        if (!s.planes[c] || !s.errs[c]) goto wf_decode_cleanup;
+    }
+    wavefront_run(&s);
+    for (size_t i=0;i<npix;i++) {
+        out_img[3*i+1]=s.planes[0][i];
+        out_img[3*i+0]=s.planes[1][i];
+        out_img[3*i+2]=s.planes[2][i];
+    }
+    for (int c=0;c<3;c++) { free(s.planes[c]); free(s.errs[c]); }
+    free(s.em);
+    return 0;
+wf_decode_cleanup:
+    for (int c=0;c<3;c++) { free(s.planes[c]); free(s.errs[c]); }
+    free(s.em);
+    return -1;
+}
 
+static size_t agm_encode_lossless_internal(const uint8_t *img,int w,int h,int channels,
+    uint8_t *out_buf,size_t out_cap,int use_prior,uint8_t prior_id,int threads) {
+    size_t header_bytes=use_prior?10u:9u;
+    if (use_prior && prior_id>10) return 0;
+    if (!img || !out_buf || w<=0 || w>65535 || h<=0 || h>65535 ||
+        (channels!=1 && channels!=3) || out_cap<header_bytes+4u) return 0;
+    if (use_prior && prior_id==10)
+        return channels==3 ? agm_encode_lossless_wavefront(img,w,h,out_buf,out_cap,threads) : 0;
+    size_t npix=(size_t)w*(size_t)h;
+    if (npix > SIZE_MAX/(size_t)channels || npix > SIZE_MAX/sizeof(int16_t)) return 0;
+
+    EntropyModels *em=NULL;
+    ChannelRLS *rls=NULL;
+    uint8_t *planes[3]={NULL,NULL,NULL};
+    int16_t *errs[3]={NULL,NULL,NULL};
+    size_t body_sz=0;
+    int failed=0;
+    RangeEnc rc;
+
+    em=(EntropyModels*)malloc(sizeof(*em));
+    rls=(ChannelRLS*)malloc(sizeof(*rls));
+    if (!em || !rls) { failed=1; goto cleanup; }
+    entropy_init_variant(em,use_prior,prior_id);
+    for (int c=0;c<channels;c++) {
+        planes[c]=(uint8_t*)malloc(npix);
+        errs[c]=(int16_t*)calloc(npix,sizeof(int16_t));
+        if (!planes[c] || !errs[c]) { failed=1; goto cleanup; }
+    }
+    if (channels==1) {
+        memcpy(planes[0],img,npix);
+    } else {
+        for (size_t i=0;i<npix;i++) {
+            planes[0][i]=img[3*i+1];
+            planes[1][i]=img[3*i+0];
+            planes[2][i]=img[3*i+2];
+        }
+    }
+
+    out_buf[0]='A'; out_buf[1]='G'; out_buf[2]='M'; out_buf[3]=use_prior?'S':'L';
+    out_buf[4]=(uint8_t)(w>>8); out_buf[5]=(uint8_t)w;
+    out_buf[6]=(uint8_t)(h>>8); out_buf[7]=(uint8_t)h;
+    out_buf[8]=(uint8_t)channels;
+    if (use_prior) out_buf[9]=prior_id;
+    rc_enc_init(&rc,out_buf+header_bytes,out_cap-header_bytes);
+
+    double feat[MAX_FEAT];
+    for (int c=0;c<channels;c++) {
+        rls_init(rls);
+        for (int y=0;y<h;y++) for (int x=0;x<w;x++) {
+            int nfeat,rls_ctx,pred_clamped,var_bin,zero_state,sign_ctx;
+            double base,pred_norm;
+            agm_predict_pixel(c,w,h,x,y,use_prior && prior_id==9,planes[c],errs[c],planes[0],errs[0],
+                planes[1],errs[1],rls,feat,&nfeat,&rls_ctx,&base,&pred_norm,&pred_clamped,
+                &var_bin,&zero_state,&sign_ctx);
+            uint8_t val=planes[c][(size_t)y*w+x];
+            encode_residual(&rc,em,c,var_bin,zero_state,sign_ctx,val,pred_clamped);
+            agm_update_pixel(w,h,x,y,val,pred_clamped,base,planes[c],errs[c],rls,feat,nfeat,rls_ctx,pred_norm);
+        }
+    }
+    body_sz=rc_enc_finish(&rc);
+    if (rc.overflow) failed=1;
+cleanup:
+    for (int c=0;c<3;c++) { free(planes[c]); free(errs[c]); }
+    free(rls);
+    free(em);
+    return failed ? 0 : header_bytes+body_sz;
+}
+size_t agm_encode_lossless(const uint8_t *img,int w,int h,int channels,uint8_t *out_buf,size_t out_cap) {
+    return agm_encode_lossless_internal(img,w,h,channels,out_buf,out_cap,0,0,3);
+}
+size_t agm_encode_lossless_prior_threads(const uint8_t *img,int w,int h,int channels,
+        uint8_t *out_buf,size_t out_cap,uint8_t prior_id,int threads) {
+    return agm_encode_lossless_internal(img,w,h,channels,out_buf,out_cap,1,prior_id,threads);
+}
+size_t agm_encode_lossless_prior(const uint8_t *img,int w,int h,int channels,
+                                 uint8_t *out_buf,size_t out_cap,uint8_t prior_id) {
+    return agm_encode_lossless_prior_threads(img,w,h,channels,out_buf,out_cap,prior_id,3);
+}
+
+static int agm_decode_lossless_internal(const uint8_t *in_buf,size_t in_len,
+                                        uint8_t *out_img,int use_prior,int threads) {
+    size_t header_bytes=use_prior?10u:9u;
+    if (!in_buf || !out_img || in_len<header_bytes+4u || in_buf[0]!='A' ||
+        in_buf[1]!='G' || in_buf[2]!='M' || in_buf[3]!=(use_prior?'S':'L')) return -1;
+    if (use_prior && in_buf[9]>10) return -1;
+    int w=((int)in_buf[4]<<8)|in_buf[5];
+    int h=((int)in_buf[6]<<8)|in_buf[7];
+    int channels=in_buf[8];
+    if (w<=0 || h<=0 || (channels!=1 && channels!=3)) return -1;
+    if (use_prior && in_buf[9]==10)
+        return channels==3 ? agm_decode_lossless_wavefront(in_buf,in_len,out_img,w,h,threads) : -1;
+    size_t npix=(size_t)w*(size_t)h;
+    if (npix>SIZE_MAX/(size_t)channels || npix>SIZE_MAX/sizeof(int16_t)) return -1;
+
+    EntropyModels *em=NULL;
+    ChannelRLS *rls=NULL;
+    uint8_t *planes[3]={NULL,NULL,NULL};
+    int16_t *errs[3]={NULL,NULL,NULL};
+    int result=-1;
+    em=(EntropyModels*)malloc(sizeof(*em));
+    rls=(ChannelRLS*)malloc(sizeof(*rls));
+    if (!em || !rls) goto cleanup;
+    entropy_init_variant(em,use_prior,use_prior?in_buf[9]:0);
+    for (int c=0;c<channels;c++) {
+        planes[c]=(uint8_t*)calloc(npix,1);
+        errs[c]=(int16_t*)calloc(npix,sizeof(int16_t));
+        if (!planes[c] || !errs[c]) goto cleanup;
+    }
+
+    RangeDec rc;
+    rc_dec_init(&rc,in_buf+header_bytes,in_len-header_bytes);
+    double feat[MAX_FEAT];
+    for (int c=0;c<channels;c++) {
+        rls_init(rls);
+        for (int y=0;y<h;y++) for (int x=0;x<w;x++) {
+            int nfeat,rls_ctx,pred_clamped,var_bin,zero_state,sign_ctx;
+            double base,pred_norm;
+            agm_predict_pixel(c,w,h,x,y,use_prior && in_buf[9]==9,planes[c],errs[c],planes[0],errs[0],
+                planes[1],errs[1],rls,feat,&nfeat,&rls_ctx,&base,&pred_norm,&pred_clamped,
+                &var_bin,&zero_state,&sign_ctx);
+            int val=decode_residual(&rc,em,c,var_bin,zero_state,sign_ctx,pred_clamped);
+            planes[c][(size_t)y*w+x]=(uint8_t)val;
+            agm_update_pixel(w,h,x,y,(uint8_t)val,pred_clamped,base,planes[c],errs[c],rls,feat,nfeat,rls_ctx,pred_norm);
+        }
+    }
+    if (channels==1) memcpy(out_img,planes[0],npix);
+    else for (size_t i=0;i<npix;i++) {
+        out_img[3*i+1]=planes[0][i];
+        out_img[3*i+0]=planes[1][i];
+        out_img[3*i+2]=planes[2][i];
+    }
+    result=0;
+cleanup:
+    for (int c=0;c<3;c++) { free(planes[c]); free(errs[c]); }
+    free(rls);
+    free(em);
+    return result;
+}
+int agm_decode_lossless_threads(const uint8_t *in_buf,size_t in_len,uint8_t *out_img,int threads) {
+    if (!in_buf || in_len<4) return -1;
+    if (in_buf[3]=='L') return agm_decode_lossless_internal(in_buf,in_len,out_img,0,threads);
+    if (in_buf[3]=='S') return agm_decode_lossless_internal(in_buf,in_len,out_img,1,threads);
+    return -1;
+}
+int agm_decode_lossless(const uint8_t *in_buf,size_t in_len,uint8_t *out_img) {
+    return agm_decode_lossless_threads(in_buf,in_len,out_img,3);
+}
 /* =========================================================================
  * Biorthogonal CDF 9/7 Multiscale Wavelet Lifting Transform (4 Levels)
  * ========================================================================= */
@@ -1208,6 +1553,7 @@ static void compute_subband_ctx(
 }
 
 static inline int predict_ll(const int32_t *qplane, int stride, int bw, int bh, int x, int y) {
+    (void)bw; (void)bh;
     if (x == 0 && y == 0) return 0;
     if (y == 0) return qplane[x - 1];
     if (x == 0) return qplane[(y - 1) * stride];
@@ -1472,6 +1818,8 @@ static void agm_upsample_chroma_guided(
 }
 
 size_t agm_encode_lossy(const uint8_t *img, int w, int h, int channels, int quality, uint8_t *out_buf, size_t out_cap) {
+    if (!img || !out_buf || w <= 0 || w > 65535 || h <= 0 || h > 65535 ||
+        (channels != 1 && channels != 3) || out_cap < 15) return 0;
     quality = clamp_i(quality, 1, 99);
     double base_step = 48.0 * pow((100.0 - quality) / 50.0, 1.38);
     if (base_step < 1.0) base_step = 1.0;
@@ -1550,19 +1898,22 @@ size_t agm_encode_lossy(const uint8_t *img, int w, int h, int channels, int qual
     }
 
     size_t body_sz = rc_enc_finish(&rc);
+    int overflow = rc.overflow;
     free(Y);
     free(qplane);
     free(wm);
-    return 11 + body_sz;
+    return overflow ? 0 : 11 + body_sz;
 }
 
 int agm_decode_lossy(const uint8_t *in_buf, size_t in_len, uint8_t *out_img) {
-    if (in_len < 11 || in_buf[0] != 'A' || in_buf[1] != 'G' || in_buf[2] != 'M' || in_buf[3] != 'P') return -1;
+    if (!in_buf || !out_img || in_len < 15 || in_buf[0] != 'A' || in_buf[1] != 'G' || in_buf[2] != 'M' || in_buf[3] != 'P') return -1;
     int w = ((int)in_buf[4] << 8) | in_buf[5];
     int h = ((int)in_buf[6] << 8) | in_buf[7];
     int channels = in_buf[8];
     int quality = in_buf[9];
     int sub_chroma = in_buf[10];
+    if (w <= 0 || h <= 0 || (channels != 1 && channels != 3) ||
+        quality < 1 || quality > 99 || (sub_chroma != 0 && sub_chroma != 1)) return -1;
 
     double base_step = 48.0 * pow((100.0 - quality) / 50.0, 1.38);
     if (base_step < 1.0) base_step = 1.0;
@@ -1658,7 +2009,7 @@ size_t agm_encode(const uint8_t *img, int w, int h, int channels, int quality, u
 }
 
 int agm_decode(const uint8_t *in_buf, size_t in_len, uint8_t *out_img, int *out_w, int *out_h, int *out_ch) {
-    if (in_len < 9 || in_buf[0] != 'A' || in_buf[1] != 'G' || in_buf[2] != 'M') return -1;
+    if (!in_buf || in_len < 9 || in_buf[0] != 'A' || in_buf[1] != 'G' || in_buf[2] != 'M') return -1;
     int w = ((int)in_buf[4] << 8) | in_buf[5];
     int h = ((int)in_buf[6] << 8) | in_buf[7];
     int ch = in_buf[8];
@@ -1666,7 +2017,7 @@ int agm_decode(const uint8_t *in_buf, size_t in_len, uint8_t *out_img, int *out_
     if (out_h) *out_h = h;
     if (out_ch) *out_ch = ch;
     if (!out_img) return 0;
-    if (in_buf[3] == 'L') {
+    if (in_buf[3] == 'L' || in_buf[3] == 'S') {
         return agm_decode_lossless(in_buf, in_len, out_img);
     } else if (in_buf[3] == 'P') {
         return agm_decode_lossy(in_buf, in_len, out_img);
@@ -1760,15 +2111,37 @@ void agm_manifold_png_engine(
     uint8_t *out_rec_img,
     uint8_t *out_png_scanlines
 ) {
+    if (!img || !out_rec_img || !out_png_scanlines || w<=0 || h<=0 ||
+        (channels!=1 && channels!=3)) return;
     size_t npix = (size_t)w * (size_t)h;
-    uint8_t *agm_stage = malloc(npix * (size_t)channels);
+    if (npix > SIZE_MAX/(size_t)channels) return;
+    size_t bytes=npix*(size_t)channels;
+    uint8_t *agm_stage = malloc(bytes);
+    if (!agm_stage) {
+        memcpy(out_rec_img,img,bytes);
+        size_t rb=(size_t)w*channels;
+        for (int y=0;y<h;y++) {
+            uint8_t *scan=out_png_scanlines+(size_t)y*(rb+1);
+            scan[0]=4;
+            for (int x=0;x<w;x++) for (int c=0;c<channels;c++) {
+                int i=(y*w+x)*channels+c;
+                int a=x?img[i-channels]:0, b=y?img[i-rb]:0;
+                int ul=(x&&y)?img[i-rb-channels]:0;
+                int p=a+b-ul, da=abs(p-a), db=abs(p-b), dc=abs(p-ul);
+                int pred=(da<=db && da<=dc)?a:((db<=dc)?b:ul);
+                scan[1+(size_t)x*channels+c]=(uint8_t)(img[i]-pred);
+            }
+        }
+        return;
+    }
 
     /* Stage 1: Project image through AGM Orthonormal CDF 9/7 Wavelet + Bilateral Manifold */
     int w_q = clamp_i(quality + 8, 30, 97);
-    size_t cap = npix * (size_t)channels * 2 + 8192;
-    uint8_t *tmp_agm = malloc(cap);
-    size_t agm_sz = agm_encode_lossy(img, w, h, channels, w_q, tmp_agm, cap);
-    agm_decode_lossy(tmp_agm, agm_sz, agm_stage);
+    size_t cap = bytes <= (SIZE_MAX-8192u)/2u ? bytes*2u+8192u : 0;
+    uint8_t *tmp_agm = cap ? malloc(cap) : NULL;
+    size_t agm_sz = tmp_agm ? agm_encode_lossy(img, w, h, channels, w_q, tmp_agm, cap) : 0;
+    if (!tmp_agm || agm_sz == 0 || agm_decode_lossy(tmp_agm, agm_sz, agm_stage) != 0)
+        memcpy(agm_stage, img, bytes);
     free(tmp_agm);
 
     double alpha_blend = (quality >= 92) ? 0.55 : ((quality >= 80) ? 0.80 : 1.0);
@@ -1818,7 +2191,7 @@ void agm_manifold_png_engine(
             int dz_i   = (int)floor(local_dz + 0.5);
 
             int pr[3];
-            double d[3];
+            double d[3] = {0.0, 0.0, 0.0};
             int q_diff[3] = {0, 0, 0};
 
             for (int c = 0; c < channels; c++) {
@@ -1902,6 +2275,8 @@ void agm_lattice_png_scanlines(
     uint8_t *out_scanlines,
     uint8_t *out_rec_img
 ) {
+    if (!img || !out_scanlines || !out_rec_img || w <= 0 || w > 65535 ||
+        h <= 0 || h > 65535 || (channels != 1 && channels != 3)) return;
     int stride = w * channels;
     int s = 2 * delta_max + 1;
 
@@ -1909,7 +2284,8 @@ void agm_lattice_png_scanlines(
         memcpy(out_rec_img, img, (size_t)h * stride);
         int hist[256];
         for (int i = 0; i < 256; i++) hist[i] = 1;
-        uint8_t cand[5][stride];
+        uint8_t *cand = (uint8_t *)malloc(5u * (size_t)stride);
+        if (!cand) return;
         for (int y = 0; y < h; y++) {
             const uint8_t *row = img + (size_t)y * stride;
             const uint8_t *prev = (y > 0) ? (img + (size_t)(y - 1) * stride) : NULL;
@@ -1919,20 +2295,20 @@ void agm_lattice_png_scanlines(
                 int a = (x >= channels) ? row[x - channels] : 0;
                 int b = prev ? prev[x] : 0;
                 int c = (prev && x >= channels) ? prev[x - channels] : 0;
-                cand[0][x] = (uint8_t)v;
-                cand[1][x] = (uint8_t)((v - a) & 0xFF);
-                cand[2][x] = (uint8_t)((v - b) & 0xFF);
-                cand[3][x] = (uint8_t)((v - ((a + b) >> 1)) & 0xFF);
+                cand[x] = (uint8_t)v;
+                cand[stride + x] = (uint8_t)((v - a) & 0xFF);
+                cand[2 * stride + x] = (uint8_t)((v - b) & 0xFF);
+                cand[3 * stride + x] = (uint8_t)((v - ((a + b) >> 1)) & 0xFF);
                 int p = a + b - c;
                 int pa = abs(p - a), pb = abs(p - b), pc = abs(p - c);
                 int pr = (pa <= pb && pa <= pc) ? a : ((pb <= pc) ? b : c);
-                cand[4][x] = (uint8_t)((v - pr) & 0xFF);
+                cand[4 * stride + x] = (uint8_t)((v - pr) & 0xFF);
             }
             int best_f = 4;
             double best_cost = 1e30;
             for (int f = 0; f < 5; f++) {
                 int rhist[256] = {0};
-                for (int x = 0; x < stride; x++) rhist[cand[f][x]]++;
+                for (int x = 0; x < stride; x++) rhist[cand[f * stride + x]]++;
                 double cost = 0.0;
                 for (int v = 0; v < 256; v++) {
                     if (rhist[v] > 0) {
@@ -1945,12 +2321,13 @@ void agm_lattice_png_scanlines(
                 }
             }
             dst_row[0] = (uint8_t)best_f;
-            memcpy(dst_row + 1, cand[best_f], stride);
+            memcpy(dst_row + 1, cand + best_f * stride, (size_t)stride);
             if (y % 8 == 7) {
                 for (int i = 0; i < 256; i++) hist[i] = (hist[i] >> 1) + 1;
             }
-            for (int x = 0; x < stride; x++) hist[cand[best_f][x]] += 2;
+            for (int x = 0; x < stride; x++) hist[cand[best_f * stride + x]] += 2;
         }
+        free(cand);
         return;
     }
 

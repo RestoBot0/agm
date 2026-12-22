@@ -1,0 +1,30 @@
+# Native build artifacts
+*.so
+*.so.*
+*.dylib
+*.dll
+*.o
+*.a
+*.exe
+
+# Python caches & environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+
+# Benchmark scratch outputs (keep CSV/JSON/Markdown reports tracked)
+benchmarks/output/
+*.agm
+*.agmt
+*.tmp
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

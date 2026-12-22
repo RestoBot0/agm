@@ -7,15 +7,24 @@ AGM V1 is the first release of the AGM image codec. It has two encoding modes pr
 
 Both modes produce AGM bitstreams with the `.agm` extension. The stream header identifies the mode: `AGML` for AGM-L and `AGMP` for AGM-P.
 
+> **Looking for V2?** Lossless **AGM-L V2** (AGM-L2, implementation 2.3ex) lives in
+> [`versions/v2/agm-l/`](../../v2/agm-l/) and adds RGBA support, tile-level CRC-32
+> verification, and RefTile/zlib engines. **AGM-P V2** (AGM-P2) lives in
+> [`versions/v2/agm-p/`](../../v2/agm-p/). See [`benchmarks/RESULTS_V2_VS_V1.md`](../../../benchmarks/RESULTS_V2_VS_V1.md)
+> for the measured V2 vs V1 comparison and [`versions/v1/README.md`](../README.md)
+> for all V1 components. V1 streams remain fully decodable here and in AGM-P2.
+
 ## Files
 
-Keep the three V1 source files together in `VERSIONS/V1/`:
+Keep the unified V1 source files together in `versions/v1/unified/`:
 
-- `agm_codec.c` — C implementation of both AGM-L and AGM-P.
-- `agm_codec.h` — C API declarations for both modes.
+- `agm_codec.c`, `agm_codec.h` — unified C implementation of both AGM-L and AGM-P.
 - `agm_codec.py` — Python command-line interface and SDK.
+- `Makefile` — portable `-O3 -std=c99 -Wall -Wextra -Werror` build (`libagm.so`).
 
-AGM-L and AGM-P do not have separate V1 C implementations: they share `agm_codec.c` and `agm_codec.h`.
+Sibling V1 components live in [`../agm-p/`](../agm-p/) (standalone lossy `AGMP`
+SDK + PNG preconditioners, verified byte-identical to this encoder's lossy mode)
+and [`../agm-t/`](../agm-t/) (AGM-T V1 general file compressor).
 
 ## Requirements and setup
 
@@ -23,10 +32,12 @@ On Debian, Ubuntu, or Chromebook Linux, install the compiler and Python dependen
 
 ```sh
 sudo apt update
-sudo apt install -y gcc python3 python3-numpy python3-pil
+sudo apt install -y build-essential python3 python3-numpy python3-pil
 ```
 
-Open a terminal in `VERSIONS/V1/`. The Python interface compiles the C implementation automatically the first time it is used. GCC must therefore be installed, and the C source must remain beside the Python file.
+From `versions/v1/unified/`, run `make` (or let `agm_codec.py` build automatically on first
+import via `make` when `libagm.so` is missing or older than the C sources).
+`NATIVE=1` opts into `-march=native`; the default build is portable.
 
 ## Command-line examples
 
@@ -63,7 +74,7 @@ Use `100` for AGM-L and a value from `1` through `99` for AGM-P. A lower or high
 ```python
 from PIL import Image
 import numpy as np
-import agm_codec
+from agm.v1 import unified as agm_codec  # run from repo root (or `import agm_codec` inside this folder)
 
 image = np.array(Image.open("input.png").convert("RGB"), dtype=np.uint8)
 
@@ -92,9 +103,18 @@ Pass `100` for AGM-L or `1`–`99` for AGM-P. The function returns the encoded b
 
 ## Input and transparency
 
-The codec handles 8-bit grayscale and RGB samples. The Python interface reads common Pillow-supported formats such as PNG, JPEG, and WebP. Images in other modes are converted to RGB before encoding. If a four-channel NumPy array is supplied, the current wrapper drops its fourth channel.
+The codec handles 8-bit `uint8` grayscale and RGB samples (other NumPy dtypes are
+rejected rather than silently truncated). The Python interface reads common
+Pillow-supported formats such as PNG, JPEG, and WebP. Images in other modes are
+converted to RGB before encoding. If a four-channel NumPy array is supplied, the
+wrapper drops its fourth channel; `encode_file` emits a `UserWarning` when an
+input file has alpha/transparency.
 
-**V1 does not preserve transparency.** If alpha matters, store it separately. AGM-L guarantees exact reconstruction of the supported pixel samples passed to the codec; it does not reproduce the original file bytes, metadata, or color profile.
+**V1 does not preserve transparency.** Use **AGM-L V2** (`versions/v2/agm-l`) for
+bit-exact RGBA (including hidden RGB under `alpha=0`) or **AGM-P2**
+(`versions/v2/agm-p`, quality 1..99) for lossy RGB with exact alpha. AGM-L
+guarantees exact reconstruction of the supported pixel samples passed to the
+codec; it does not reproduce the original file bytes, metadata, or color profile.
 
 ## Important notes
 
