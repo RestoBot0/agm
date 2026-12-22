@@ -4,14 +4,15 @@
 Every frame is produced by AGM's own code (no lzma / zlib / bz2 / brotli).
 The encoder evaluates native candidates and keeps the smallest frame:
 
-    0   stored    -- byte-for-byte passthrough when nothing compresses smaller
-    33  BWT+PPM   -- C99 radix-doubling BWT -> MTF/RLE -> C99 Method-D PPM
-    34  X34J      -- XML tokenizer + front-coded dict -> BWT -> MTF/RLE -> Method-D
-    35  chunked   -- balanced <=4 MiB blocks of 33 or 37 (inputs over 8 MiB)
-    37  AGM-CM    -- C99 bitwise context-mixing coder with logistic mixer + APM/SSE
+    0  stored    -- byte-for-byte passthrough when nothing compresses smaller
+    1  BWT+PPM   -- C99 radix-doubling BWT -> MTF/RLE -> C99 Method-D PPM
+    2  XML       -- XML tokenizer + front-coded dict -> BWT -> MTF/RLE -> Method-D
+    3  chunked   -- balanced <=4 MiB blocks of codec 1 or 4 (inputs over 8 MiB)
+    4  AGM-CM    -- C99 bitwise context-mixing coder with logistic mixer + APM/SSE
 
 Frames carry a 14-byte big-endian header (>4sBBII: magic, version=1, codec,
-raw_len, crc32). AGM-T V1 has no legacy pre-v1 compatibility (none shipped).
+raw_len, crc32). AGM-T V1 is the first release of this format: there is no
+earlier version to stay compatible with.
 
 Usage:
     python3 agmt.py encode INPUT [OUTPUT]
@@ -43,17 +44,17 @@ def _load_sibling(stem: str):
     return mod
 
 
-x34 = _load_sibling("x34")
-backend = _load_sibling("backend")
+agmt_codec = _load_sibling("agmt_codec")
+ppm_backend = _load_sibling("ppm_backend")
 cm_backend = _load_sibling("cm_backend")
 
 MAGIC = b"AGMT"
-VERSION = 1          # AGM-T V1: first public release, no legacy compatibility
-CODEC_STORED = 0
-CODEC_BWT_PPM = 33   # generic BWT + MTF/RLE + Method-D PPM on raw bytes
-CODEC_CHUNKED = 35   # same, split into contiguous blocks (files over the 8 MiB limit)
-CODEC_XML = 34       # X34J: XML tokenizer + front-coded dictionary + BWT + PPM
-CODEC_CM = 37        # AGM-CM: native context-mixing coder (imagery / records)
+VERSION = 1          # AGM-T V1: first release of this format
+CODEC_STORED = 0     # raw passthrough
+CODEC_BWT_PPM = 1    # BWT + MTF/RLE + Method-D PPM on raw bytes
+CODEC_XML = 2        # XML tokenizer + front-coded dictionary + BWT + PPM
+CODEC_CHUNKED = 3    # the same, split into contiguous blocks (files over 8 MiB)
+CODEC_CM = 4         # AGM-CM: native context-mixing coder (imagery / records)
 
 _BWT_HEADER = struct.Struct(">4sIIIBII")   # magic, raw_len, primary, mtf_len, order, bits, coded_len
 
@@ -65,7 +66,7 @@ class AgmtError(ValueError):
 
 
 def _is_xml_dense(raw: bytes) -> bool:
-    """Same probe the V34 selector used before committing to the XML path."""
+    """Density probe that decides whether the XML candidate is worth trying."""
     if not 100_000 <= len(raw) <= 8 * 1024 * 1024:
         return False
     head = raw[:65536]
@@ -94,7 +95,7 @@ def _pick_params(mtf: bytes) -> tuple[int, tuple, int]:
     best = None
     for lim in _LIMITS:
         for order in _ORDERS:
-            bits, coded = backend.encode(sample, order, 8192, lim, False)
+            bits, coded = ppm_backend.encode(sample, order, 8192, lim, False)
             if best is None or len(coded) < len(best[0]):
                 best = (coded, order, lim, bits)
     _, order, lim, _ = best
@@ -105,10 +106,10 @@ def encode_generic(raw: bytes) -> bytes | None:
     """BWT + MTF/RLE + Method-D PPM over raw bytes. Fully self-contained: native only."""
     if not 256 <= len(raw) <= 10 * 1024 * 1024:
         return None
-    last, primary = backend.bwt_transform(raw)
-    mtf = x34._mtf_rle_encode(last)
+    last, primary = ppm_backend.bwt_transform(raw)
+    mtf = agmt_codec._mtf_rle_encode(last)
     order, lim, _ = _pick_params(mtf)
-    bits, coded = backend.encode(mtf, order, 8192, lim, False)
+    bits, coded = ppm_backend.encode(mtf, order, 8192, lim, False)
     if len(coded) + _BWT_HEADER.size >= len(raw):
         return None
     tag = _LIMIT_TAGS[lim]
@@ -134,15 +135,15 @@ def _decode_bwt_part(payload: bytes, expected_raw_len: int | None = None) -> byt
     if tag >= len(_LIMITS):
         raise AgmtError("invalid BWT PPM limit tag")
     lim = _LIMITS[tag]
-    # Early draft encoders wrote lim[1] (256) instead of lim[2]; tag is authoritative.
+    # The order-2 cap field is informational: the tag is authoritative.
     if cap2 not in (lim[2], 256):
         raise AgmtError("invalid BWT PPM order-2 cap field")
     if len(payload) != base + 3 + coded_len:
         raise AgmtError("generic BWT payload length mismatch")
     coded = payload[base + 3:]
-    mtf = backend.decode(bits, coded, mtf_len, order, 8192, lim, False)
-    last = x34._mtf_rle_decode(mtf, raw_len)
-    out = x34._bwt_inverse(last, primary)
+    mtf = ppm_backend.decode(bits, coded, mtf_len, order, 8192, lim, False)
+    last = agmt_codec._mtf_rle_decode(mtf, raw_len)
+    out = agmt_codec._bwt_inverse(last, primary)
     if len(out) != raw_len:
         raise AgmtError("inverse BWT length mismatch")
     return out
@@ -176,10 +177,10 @@ def encode_chunked(raw: bytes) -> bytes | None:
     out = bytearray(len(blocks).to_bytes(4, "big"))
     for block in blocks:
         part = encode_generic(block)
-        kind = 33
+        kind = CODEC_BWT_PPM
         alt = encode_cm(block)
         if alt is not None and (part is None or len(alt) < len(part)):
-            part, kind = len(block).to_bytes(4, "big") + alt, 37
+            part, kind = len(block).to_bytes(4, "big") + alt, CODEC_CM
         if part is None:
             return None
         out.extend(len(part).to_bytes(4, "big"))
@@ -261,7 +262,7 @@ def encode(raw: bytes) -> bytes:
     best = None
     codec = CODEC_STORED
     if _is_xml_dense(raw):
-        xml = x34.build_candidate(raw, b"X34J")
+        xml = agmt_codec.build_candidate(raw)
         if xml is not None:
             best, codec = xml, CODEC_XML
     generic = encode_generic(raw)
@@ -295,7 +296,7 @@ def decode(stream: bytes) -> bytes:
         if codec == CODEC_STORED:
             out = body
         elif codec == CODEC_XML:
-            out = x34.decode_candidate(body)
+            out = agmt_codec.decode_candidate(body)
         elif codec == CODEC_CM:
             if raw_len < 1 or len(body) < 2:
                 raise AgmtError("truncated AGM-CM frame")
@@ -426,7 +427,7 @@ def main(argv: list[str]) -> int:
         if magic != MAGIC:
             print(f"error: not an AGM-T stream (magic {magic!r})", file=sys.stderr)
             return 1
-        names = {CODEC_STORED: "stored", CODEC_BWT_PPM: "BWT+PPM", CODEC_XML: "X34J",
+        names = {CODEC_STORED: "stored", CODEC_BWT_PPM: "BWT+PPM", CODEC_XML: "XML",
                  CODEC_CHUNKED: "chunked", CODEC_CM: "AGM-CM"}
         ratio = f"{len(stream) / raw_len * 100:.1f}%" if raw_len else "n/a"
         print(f"AGMT v{version}  codec={codec} ({names.get(codec, 'unknown')})  "

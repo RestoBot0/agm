@@ -41,12 +41,12 @@ def test_all_components_coexist_without_collisions():
 def test_agmt_does_not_clobber_generic_backend_module():
     code = (
         "import sys, types; "
-        "sentinel = types.ModuleType('backend'); sentinel.tag = 'user-app'; "
-        "sys.modules['backend'] = sentinel; "
+        "sentinel = types.ModuleType('ppm_backend'); sentinel.tag = 'user-app'; "
+        "sys.modules['ppm_backend'] = sentinel; "
         "before = list(sys.path); "
         "from agm.v1 import agm_t; "
         "assert agm_t.decode(agm_t.encode(b'abc' * 500)) == b'abc' * 500; "
-        "assert sys.modules['backend'] is sentinel; "
+        "assert sys.modules['ppm_backend'] is sentinel; "
         "assert sys.path == before"
     )
     subprocess.run([sys.executable, "-c", code], check=True, cwd=_REPO_ROOT)

@@ -1,4 +1,4 @@
-# AGM (Anisotropic Geodesic Manifold) Native Image Codec (`.agm`)
+# AGM (Anisotropic Geodesic Manifold) — image codecs and a file compressor
 
 A from-first-principles mathematical image compression codec implemented in pure C99 with a Python SDK & CLI — plus the **AGM-T V1** general-purpose file compressor. Licensed under [MIT](LICENSE).
 
@@ -9,7 +9,17 @@ At the heart of AGM are **Four Mathematical Pillars** (below). They are the core
 
 See **[`benchmarks/RESULTS_V2_VS_V1.md`](benchmarks/RESULTS_V2_VS_V1.md)** for the full 16-image V2-vs-V1 report.
 
-### Releases in this repository
+## Which format should I use?
+
+| I want to… | Use | Python entry point |
+|---|---|---|
+| Store images losslessly, best ratio | **AGM-L V2** (`AGM2`, RefTile) | `from agm.v2 import agm_l` |
+| Store images losslessly, maximum speed | **AGM-L V2** zlib engine | `agm_l.encode(img, level=1)` |
+| Store images lossily, quality 1..99 | **AGM-P V2** (`AGP2` / `AGMP`) | `from agm.v2 import agm_p` |
+| Read/write the frozen V1 image format | **AGM-L V1** (`AGML`) / **AGM-P V1** (`AGMP`) | `from agm.v1 import unified` |
+| Compress arbitrary files (text, XML, archives) | **AGM-T V1** (`.agmt`) | `from agm.v1 import agm_t` |
+
+**All releases in this repository**
 
 | Release | Lossless | Lossy | Directories |
 |---|---|---|---|
@@ -20,6 +30,104 @@ See **[`benchmarks/RESULTS_V2_VS_V1.md`](benchmarks/RESULTS_V2_VS_V1.md)** for t
 > **Versioning:** `2.3ex` is the development/implementation revision of AGM-L that
 > **publishes as V2** (AGM-L V2 / AGM-L2). Its container stores format version `2.3`
 > in the `AGM2` header; refer to the release as **V2**, not "v2.3".
+
+## Contents
+
+- [Which format should I use?](#which-format-should-i-use)
+- [Quick start](#quick-start)
+- [Integrating AGM into a project](#integrating-agm-into-a-project)
+- [The Four Mathematical Pillars of AGM](#the-four-mathematical-pillars-of-agm)
+- [Native binary format specifications](#native-binary-format-specifications)
+- [V2 vs V1 — measured benchmark summary](#v2-vs-v1--measured-benchmark-summary)
+- [API reference](#api-reference)
+- [Repository layout](#repository-layout)
+- [Additional notes](#additional-notes)
+
+---
+
+## Quick start
+
+**Requirements:** Python 3.10+, a C99 compiler (`gcc`/`clang`), `make`, and zlib
+headers (`zlib1g-dev` on Debian/Ubuntu) for AGM-L V2. OpenMP is enabled by
+default for V2; `make -C agm build OPENMP=0` builds single-threaded.
+
+```sh
+git clone https://github.com/RestoBot0/agm.git
+cd agm
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r requirements-dev.txt
+
+make -C agm build     # builds all five native libraries with -Wall -Wextra -Werror
+make -C agm test      # pytest suite + AGM-T self-test + bitstream hash check
+```
+
+Then use the codecs from Python:
+
+```python
+import numpy as np
+from PIL import Image
+
+from agm.v2 import agm_l, agm_p      # AGM-L V2 (lossless), AGM-P V2 (lossy)
+from agm.v1 import agm_t             # AGM-T V1 (general-purpose file codec)
+
+img = np.asarray(Image.open("input.png"), dtype=np.uint8)   # (H,W) | (H,W,3) | (H,W,4)
+
+# Lossless: bit-exact, CRC-verified, Gray / RGB / RGBA
+data = agm_l.encode_reftile(img, tile=(512, 512), threads=0)
+assert np.array_equal(agm_l.decode(data, threads=0), img)
+
+# Lossy: quality 1..99
+lossy = agm_p.encode(img, quality=85)
+restored = agm_p.decode(lossy)
+
+# Any bytes at all
+frame = agm_t.encode(b"arbitrary file bytes")
+assert agm_t.decode(frame) == b"arbitrary file bytes"
+```
+
+`img` is a NumPy `uint8` array: `(H, W)` for grayscale, `(H, W, 3)` for RGB, or
+`(H, W, 4)` for RGBA.
+
+Or from the command line:
+
+```sh
+python3 versions/v2/agm-l/agm_codec.py encode input.png out.agm --codec reftile --tile 512
+python3 versions/v2/agm-l/agm_codec.py decode out.agm restored.png
+python3 versions/v2/agm-p/agm_codec.py encode input.png lossy.agm --quality 85
+python3 versions/v2/agm-p/agm_codec.py decode lossy.agm restored.png
+python3 versions/v1/unified/agm_codec.py encode input.png v1.agm --quality 100
+python3 versions/v1/agm-t/agmt.py encode archive.tar
+```
+
+## Integrating AGM into a project
+
+There are three practical ways to use this repository, in increasing order of
+control:
+
+1. **As a checkout.** Clone the repository, run `make -C agm build`, and put the
+   repository root on `PYTHONPATH` (or `sys.path`). Import the components through
+   the `agm` namespace — `from agm.v2 import agm_l` — which loads each release's
+   files by path, so identical file names in different releases never collide.
+2. **Vendored.** Copy the `agm/` and `versions/` directories into your project.
+   They are plain Python plus C sources with no build-time dependency on the
+   rest of the repository; `make -C agm build` inside the vendored copy produces
+   the same native libraries.
+3. **Pure C.** Compile the C sources of the component you need directly into
+   your application — `versions/v2/agm-l/agm_codec.c` + `agm_l1_core.c` for
+   AGM-L V2, `versions/v1/unified/agm_codec.c` for V1. The C API is listed in
+   the [API reference](#api-reference) below.
+
+Notes that matter when integrating:
+
+- **V2 is the current release.** `AGM2` (AGM-L V2) and `AGP2`/`AGL2` (AGM-P V2)
+  carry per-tile and per-pixel CRC checks; V1 `AGML`/`AGMP` only detect a
+  truncated range-coder stream.
+- **Alpha needs V2.** V1 image codecs are grayscale/RGB only — RGBA input is
+  encoded as RGB. Use AGM-L V2 (lossless alpha) or AGM-P V2 (lossy RGB + exact
+  lossless alpha) when transparency matters.
+- **Every decoder validates its input.** Headers, lengths, checksums, and
+  buffer sizes are checked before any output is produced, and malformed streams
+  raise a clear error instead of returning partial data.
 
 ---
 
@@ -174,7 +282,7 @@ Offset  Size      Type       Description
 - **`AGP2` v1 (24-byte big-endian header):** target quality, channels, refinement mode (`0` = RGBA bundle with lossless `AGML` alpha sidecar; `8` = vertical-edge / x-gradient isotonic projection; `9` = horizontal-edge / y-gradient; `0..7` legacy modes decodable), payload lengths, and **CRC-32** checksums.
 - **`AGP2` v2 (17 bytes for RGB):** exact flat-color stream with dimensions, channel sample(s), quality metadata, and **CRC-16**; emitted only when strictly smaller than V1.
 - **`AGL2` (32-byte header):** lossless RGBA bundle of separate `AGML` RGB + `AGML` alpha streams with **CRC-32** checks (decodable by `agm.v2.agm_p`).
-- **`AGMT` v1 (14-byte `>4sBBII` header):** AGM-T V1 general file frame (`magic`, `version=1`, `codec` ∈ {0, 33, 34, 35, 37}, `raw_len`, IEEE **CRC-32**).
+- **`AGMT` v1 (14-byte `>4sBBII` header):** AGM-T V1 general file frame (`magic`, `version=1`, `codec` ∈ {0 `stored`, 1 `BWT+PPM`, 2 `XML`, 3 `chunked`, 4 `AGM-CM`}, `raw_len`, IEEE **CRC-32**).
 
 ### Compatibility & alpha matrix
 
@@ -214,22 +322,9 @@ Full methodology, per-image tables, matched-byte RD curves, and raw CSV/JSON:
 
 ---
 
-## Quick Start & Integration Guide
+## API reference
 
-### 1. Install & build all components
-
-Requires Python 3.10+, a C99 compiler (`gcc`/`clang`), `make`, and zlib headers
-(`zlib1g-dev` on Debian/Ubuntu) for AGM-L V2. OpenMP is enabled by default for V2
-(`OPENMP=0` builds single-threaded).
-
-```sh
-python3 -m venv .venv && . .venv/bin/activate
-pip install -r requirements-dev.txt
-make -C agm build   # all 5 C libraries with -Wall -Wextra -Werror (portable -O3)
-make -C agm test    # pytest tests/ + AGM-T selftest + quick bitstream hash check
-```
-
-### 2. Python SDK (via the `agm` namespace)
+### Python SDK (via the `agm` namespace)
 
 Import components from the repository root — no `sys.path` edits or `importlib`
 boilerplate, and no collisions between same-named `agm_codec.py` files:
@@ -265,7 +360,7 @@ assert agm_t.decode(frame) == b"arbitrary file bytes"
 Each component module can also still be run/imported standalone from inside its own
 directory (e.g. `cd versions/v2/agm-l && python3 -c "import agm_codec"`).
 
-### 3. Command-Line Interfaces
+### Command-line interfaces
 
 ```sh
 # AGM-L V2 — best ratio (RefTile, 512-px tiles) or fast default (zlib)
@@ -288,7 +383,7 @@ python3 versions/v1/agm-t/agmt.py info archive.tar.agmt
 python3 versions/v1/agm-t/agmt.py decode archive.tar.agmt
 ```
 
-### 4. Pure C99 APIs
+### Pure C99 APIs
 
 V1 unified (`versions/v1/unified/agm_codec.h`, link `agm_codec.c -lm`):
 
@@ -326,7 +421,7 @@ free(buf);
 free(pixels_out);
 ```
 
-### 5. Reproduce benchmarks & verify bitstreams
+### Reproduce benchmarks & verify bitstreams
 
 ```sh
 make -C agm benchmark          # ~9 min: full 3-repeat corpus -> benchmarks/RESULTS_V2_VS_V1.md + results/
@@ -352,7 +447,7 @@ versions/
     README.md                    V1 release overview
     unified/                     Original V1 codec: agm_codec.{c,h,py} (AGML + AGMP), Makefile
     agm-p/                       Standalone AGM-P V1: agm_p.py + AGMP C core + PNG preconditioners
-    agm-t/                       AGM-T V1 general file compressor (.agmt), Makefile, RESULTS_V1.md
+    agm-t/                       AGM-T V1 general file compressor (.agmt): agmt.py, agmt_codec.py, PPM/CM backends, Makefile, RESULTS_V1.md
   v2/
     README.md                    V2 release overview (publishes as V2; AGM-L impl 2.3ex)
     agm-l/                       AGM-L V2 (AGM-L2): AGM2 container, RefTile + zlib, agm_l1_core.{c,h}

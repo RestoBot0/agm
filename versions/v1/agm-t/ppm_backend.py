@@ -1,8 +1,9 @@
-"""Compile native_method_d.c and bind both Method-D and the C BWT.
+"""ctypes binding for the native Method-D PPM coder and the C BWT.
 
-The recovered backend loader implements encode/decode only; agmt_bwt_transform
-exists in the C source (line 251) but was never bound. Add it here so the
-47.54x path is live.
+``encode`` / ``decode`` wrap the C99 Method-D range coder; ``bwt_transform``
+wraps the radix-doubling Burrows-Wheeler transform used by the generic and XML
+candidates. The shared library is built on first use and rebuilt whenever the
+C source is newer.
 """
 from __future__ import annotations
 import ctypes

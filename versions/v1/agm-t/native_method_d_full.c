@@ -1,4 +1,4 @@
-/* C99 Method-D PPM range coder. Wire arithmetic matches native_ppm_codec.py. */
+/* C99 Method-D PPM range coder used by the AGM-T generic and XML candidates. */
 #include <stdint.h>
 #include <stddef.h>
 #include <stdlib.h>

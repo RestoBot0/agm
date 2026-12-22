@@ -75,12 +75,22 @@ def test_public_tree_has_no_internal_archive_or_local_paths():
         "/home/" + "user",
         "09_V1_" + "FINAL",
         "VERIFY_" + "ALL",
+        "native_" + "ppm_codec",
+        "x" + "34.py",
     )
     files = subprocess.check_output(["git", "ls-files"], cwd=ROOT, text=True).splitlines()
     files += subprocess.check_output(
         ["git", "ls-files", "--others", "--exclude-standard"], cwd=ROOT, text=True
     ).splitlines()
     text_suffixes = {".py", ".md", ".sh", ".yml", ".yaml", ".json", ".csv", ".c", ".h", ".txt"}
+    # Internal prototype code names, matched with a boundary so hexadecimal
+    # literals (0x34f4...) are not false positives.
+    code_names = [
+        re.compile(r"(?<![0-9A-Za-z_])x" + "34", re.IGNORECASE),
+        re.compile(r"(?<![0-9A-Za-z_])v" + "34", re.IGNORECASE),
+        re.compile(r"(?<![0-9A-Za-z_])v" + "28", re.IGNORECASE),
+        re.compile(r"(?<![0-9A-Za-z_])x" + "35", re.IGNORECASE),
+    ]
     offenders = []
     for rel in sorted(set(files)):
         p = ROOT / rel
@@ -93,4 +103,6 @@ def test_public_tree_has_no_internal_archive_or_local_paths():
             for n in needles:
                 if n.lower() in line.lower():
                     offenders.append(f"{rel}:{lineno}: matched {n!r}")
+            if any(c.search(line) for c in code_names):
+                offenders.append(f"{rel}:{lineno}: matched an internal prototype code name")
     assert not offenders, "Internal archive IDs or local paths remain:\n" + "\n".join(offenders)

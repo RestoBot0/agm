@@ -1,7 +1,9 @@
-"""X34J / X34K candidate builder — recreated from recovered source.
+"""AGM-T V1 codec internals: BWT / MTF primitives and the XML candidate codec.
 
-X34J = magic|raw|token_len|primary|mtf_len|dict_len|2|bits|coded_len|dict_coded_len|dict_bits|dict_coded|coded
-X34K = identical, only mtf_children=True
+The XML candidate payload (magic ``XML1``) is laid out as:
+
+    magic | raw_len | token_len | primary | mtf_len | dict_len | order(2) | bits
+          | coded_len | dict_coded_len | dict_bits | dict_coded | coded
 """
 from __future__ import annotations
 import collections, importlib.util, re, sys
@@ -23,13 +25,15 @@ def _load_sibling(stem: str):
     return mod
 
 
-backend = _load_sibling("backend")
+ppm_backend = _load_sibling("ppm_backend")
 
 MAX_MATCH_BYTES = 8 * 1024 * 1024
-V34_XML_PPM_SORTED_LIMITS = (0, 256, 256, 16384, 16384, 8192, 4096, 2048, 1024)
-V34_XML_PPM_MODEL_LIMITS = (0, 256, 1024, 16384, 16384, 8192, 4096, 2048, 1024)
+XML_PPM_SORTED_LIMITS = (0, 256, 256, 16384, 16384, 8192, 4096, 2048, 1024)
 # encode_ppm_method_d default when model_limits is omitted:
 _DEFAULT_MODEL_LIMITS = (0, 256, 16384, 16384, 16384, 8192, 4096, 2048, 1024)
+
+# Payload marker for the XML candidate (inside an ``AGMT`` frame).
+XML_MAGIC = b"XML1"
 
 
 def _put_varint(out: bytearray, value: int) -> None:
@@ -97,57 +101,12 @@ def _mtf_rle_decode(data: bytes, expected_size: int) -> bytes:
     return bytes(out)
 
 
-def _bwt_transform_python(data: bytes):
-    """Reference cyclic radix-doubling, used as a correctness oracle."""
-    n = len(data)
-    order = sorted(range(n), key=data.__getitem__)
-    classes = [0] * n
-    class_id = 0
-    for i in range(1, n):
-        if data[order[i]] != data[order[i - 1]]:
-            class_id += 1
-        classes[order[i]] = class_id
-    shift = 1
-    while shift < n:
-        shifted = [p - shift if p >= shift else p - shift + n for p in order]
-        counts = [0] * (class_id + 1)
-        for p in shifted:
-            counts[classes[p]] += 1
-        starts = [0] * (class_id + 1)
-        for i in range(1, len(starts)):
-            starts[i] = starts[i - 1] + counts[i - 1]
-        new_order = [0] * n
-        for p in shifted:
-            g = classes[p]
-            new_order[starts[g]] = p
-            starts[g] += 1
-        order = new_order
-        new_classes = [0] * n
-        new_id = 0
-        for i in range(1, n):
-            cur, prev = order[i], order[i - 1]
-            cn = cur + shift
-            if cn >= n:
-                cn -= n
-            pn = prev + shift
-            if pn >= n:
-                pn -= n
-            if classes[cur] != classes[prev] or classes[cn] != classes[pn]:
-                new_id += 1
-            new_classes[cur] = new_id
-        classes = new_classes
-        class_id = new_id
-        shift <<= 1
-    last = bytes(data[(p - 1) % n] for p in order)
-    return last, order.index(0)
-
-
 def _bwt_transform(data: bytes):
-    return backend.bwt_transform(data)
+    return ppm_backend.bwt_transform(data)
 
 
-def _v34_xml_tokenize_sorted(block: bytes, max_words: int = 254):
-    """V34 XML tokens, lexical IDs, NUL-delimited front-coded dictionary."""
+def _xml_tokenize_sorted(block: bytes, max_words: int = 254):
+    """XML tokens, lexical IDs, NUL-delimited front-coded dictionary."""
     if not 1 <= max_words <= 254:
         raise ValueError("XML vocabulary cap out of range")
     pattern = rb"</?[A-Za-z_:][A-Za-z0-9_.:-]{0,63}"
@@ -186,65 +145,7 @@ def _v34_xml_tokenize_sorted(block: bytes, max_words: int = 254):
     return bytes(encoded), bytes(front)
 
 
-def _v34_xml_tokenize_frequency_ids(block: bytes, max_words: int = 254):
-    """X34K v2: lexical front-coding, IDs assigned by token gain rank."""
-    pattern = rb"</?[A-Za-z_:][A-Za-z0-9_.:-]{0,63}"
-    counts = collections.Counter(m.group() for m in re.finditer(pattern, block))
-    ranked = []
-    for token, freq in counts.items():
-        gain = (len(token) - 2) * freq - len(token) - 2
-        if freq >= 2 and gain > 0:
-            ranked.append((gain, token))
-    ranked.sort(key=lambda item: (-item[0], item[1]))
-    ranked = ranked[:max_words]
-    if len(ranked) < 4:
-        return None
-    ids = {token: i + 1 for i, (_g, token) in enumerate(ranked)}
-    words = sorted(ids)
-    match_pattern = re.compile(b"|".join(
-        re.escape(t) for t in sorted(words, key=lambda x: (-len(x), x))))
-    encoded = bytearray()
-    pos = 0
-    for m in match_pattern.finditer(block):
-        encoded.extend(block[pos:m.start()].replace(b"\x00", b"\x00\x00"))
-        encoded.extend((0, ids[m.group()]))
-        pos = m.end()
-    encoded.extend(block[pos:].replace(b"\x00", b"\x00\x00"))
-    # Each row: frequency-rank ID, lexical LCP length, suffix, NUL.
-    front = bytearray(len(words).to_bytes(2, "big"))
-    previous = b""
-    for token in words:
-        prefix = 0
-        while prefix < min(len(previous), len(token)) and previous[prefix] == token[prefix]:
-            prefix += 1
-        front.extend((ids[token], prefix))
-        front.extend(token[prefix:])
-        front.append(0)
-        previous = token
-    if len(encoded) + len(front) >= len(block):
-        return None
-    return bytes(encoded), bytes(front)
-
-
-def _decode_frequency_dictionary(data: bytes):
-    """Inverse of the X34K front-coded dictionary -> (id -> token) mapping."""
-    count = int.from_bytes(data[:2], "big")
-    table, previous, offset = {}, b"", 2
-    for _ in range(count):
-        token_id = data[offset]
-        prefix = data[offset + 1]
-        offset += 2
-        end = data.find(b"\x00", offset)
-        if end < 0 or prefix > len(previous):
-            raise ValueError("Invalid X34K front-coded entry")
-        token = previous[:prefix] + data[offset:end]
-        table[token_id] = token
-        previous = token
-        offset = end + 1
-    return table
-
-
-def _decode_v34_xml_front_dictionary(data: bytes) -> bytes:
+def _decode_xml_front_dictionary(data: bytes) -> bytes:
     if len(data) < 2:
         raise ValueError("Truncated front-coded dictionary")
     count = int.from_bytes(data[:2], "big")
@@ -253,12 +154,12 @@ def _decode_v34_xml_front_dictionary(data: bytes) -> bytes:
     offset = 2
     for _ in range(count):
         if offset >= len(data):
-            raise ValueError("Invalid V34 XML front-coded entry")
+            raise ValueError("Invalid XML front-coded entry")
         prefix = data[offset]
         offset += 1
         end = data.find(b"\x00", offset)
         if end < 0 or prefix > len(previous):
-            raise ValueError("Invalid V34 XML front-coded entry")
+            raise ValueError("Invalid XML front-coded entry")
         token = previous[:prefix] + data[offset:end]
         out.append(prefix)
         out.extend(data[offset:end])
@@ -281,7 +182,7 @@ def tokenize_words(front_dict: bytes):
     return words
 
 
-def _decode_v34_xml_tokens(tokenized: bytes, dictionary: bytes, raw_len: int) -> bytes:
+def _decode_xml_tokens(tokenized: bytes, dictionary: bytes, raw_len: int) -> bytes:
     words = tokenize_words(dictionary)
     out = bytearray()
     i = 0
@@ -305,18 +206,18 @@ def _decode_v34_xml_tokens(tokenized: bytes, dictionary: bytes, raw_len: int) ->
     return bytes(out)
 
 
-def build_candidate(raw: bytes, magic: bytes) -> bytes | None:
-    pair = _v34_xml_tokenize_sorted(raw)
+def build_candidate(raw: bytes) -> bytes | None:
+    """Build the XML candidate payload for ``raw`` (or ``None`` if it cannot help)."""
+    pair = _xml_tokenize_sorted(raw)
     if pair is None:
         return None
     tokenized, front_dictionary = pair
-    mtf_children = magic == b"X34K"
     last_column, primary = _bwt_transform(tokenized)
     mtf = _mtf_rle_encode(last_column)
-    bits, coded = backend.encode(mtf, 2, 8192, V34_XML_PPM_SORTED_LIMITS, mtf_children)
-    dict_bits, dict_coded = backend.encode(front_dictionary, 3, 8192,
-                                           _DEFAULT_MODEL_LIMITS, mtf_children)
-    return (magic + len(raw).to_bytes(4, "big") + len(tokenized).to_bytes(4, "big")
+    bits, coded = ppm_backend.encode(mtf, 2, 8192, XML_PPM_SORTED_LIMITS, False)
+    dict_bits, dict_coded = ppm_backend.encode(front_dictionary, 3, 8192,
+                                           _DEFAULT_MODEL_LIMITS, False)
+    return (XML_MAGIC + len(raw).to_bytes(4, "big") + len(tokenized).to_bytes(4, "big")
             + primary.to_bytes(4, "big") + len(mtf).to_bytes(4, "big")
             + len(front_dictionary).to_bytes(4, "big") + bytes((2,))
             + bits.to_bytes(4, "big") + len(coded).to_bytes(4, "big")
@@ -325,9 +226,8 @@ def build_candidate(raw: bytes, magic: bytes) -> bytes | None:
 
 
 def decode_candidate(payload: bytes) -> bytes:
-    magic = payload[:4]
-    if magic not in (b"X34J", b"X34K"):
-        raise ValueError("not an X34J/X34K stream")
+    if payload[:4] != XML_MAGIC:
+        raise ValueError("not an XML candidate stream")
     raw_len = int.from_bytes(payload[4:8], "big")
     token_len = int.from_bytes(payload[8:12], "big")
     primary = int.from_bytes(payload[12:16], "big")
@@ -342,14 +242,14 @@ def decode_candidate(payload: bytes) -> bytes:
     coded = payload[41 + dict_coded_len:41 + dict_coded_len + coded_len]
     if order != 2:
         raise ValueError("unexpected order")
-    dictionary = _decode_v34_xml_front_dictionary(
-        backend.decode(dict_bits, dict_coded, dict_len, 3, 8192,
-                       _DEFAULT_MODEL_LIMITS, magic == b"X34K"))
-    mtf = backend.decode(bits, coded, mtf_len, order, 8192,
-                         V34_XML_PPM_SORTED_LIMITS, magic == b"X34K")
+    dictionary = _decode_xml_front_dictionary(
+        ppm_backend.decode(dict_bits, dict_coded, dict_len, 3, 8192,
+                       _DEFAULT_MODEL_LIMITS, False))
+    mtf = ppm_backend.decode(bits, coded, mtf_len, order, 8192,
+                         XML_PPM_SORTED_LIMITS, False)
     last_column = _mtf_rle_decode(mtf, token_len)
     tokenized = _bwt_inverse(last_column, primary)
-    return _decode_v34_xml_tokens(tokenized, dictionary, raw_len)
+    return _decode_xml_tokens(tokenized, dictionary, raw_len)
 
 
 def _bwt_inverse(last_column: bytes, primary: int) -> bytes:
@@ -374,52 +274,3 @@ def _bwt_inverse(last_column: bytes, primary: int) -> bytes:
         out[i] = last_column[row]
         row = nxt[row]
     return bytes(out)
-
-
-# --------------------------------------------------------------------------
-# Frame layer: real .agmt streams (header + payload), V34 and V35
-# --------------------------------------------------------------------------
-import struct, binascii
-
-_HEADER_V2 = struct.Struct(">4sBBII")   # magic, version, codec, raw_len, crc32  (14 B)
-MAGIC = b"AGMT"
-CODEC_V34_XML_BWT_PPM = 32
-V35_PHASE1_MAGIC = b"X35A"
-
-
-def encode_frame(raw: bytes, payload: bytes, version: int = 34,
-                 codec: int = CODEC_V34_XML_BWT_PPM) -> bytes:
-    crc = binascii.crc32(raw) & 0xFFFFFFFF
-    return _HEADER_V2.pack(MAGIC, version, codec, len(raw), crc) + payload
-
-
-def decode_frame(stream: bytes) -> bytes:
-    if len(stream) < _HEADER_V2.size:
-        raise ValueError("truncated AGM-T header")
-    magic, version, codec, raw_len, crc = _HEADER_V2.unpack_from(stream)
-    if magic != MAGIC:
-        raise ValueError(f"bad magic {magic!r}")
-    if codec != CODEC_V34_XML_BWT_PPM:
-        raise ValueError(f"unsupported codec {codec}")
-    payload = stream[_HEADER_V2.size:]
-    if version == 35:
-        if payload[:4] != V35_PHASE1_MAGIC:
-            raise ValueError("V35 frame lacks X35A marker")
-        payload = b"X34J" + payload[4:]
-    elif version != 34:
-        raise ValueError(f"unsupported version {version}")
-    raw = decode_candidate(payload)
-    if binascii.crc32(raw) & 0xFFFFFFFF != crc:
-        raise ValueError("CRC mismatch")
-    if len(raw) != raw_len:
-        raise ValueError("length mismatch")
-    return raw
-
-
-def to_v35(frame34: bytes) -> bytes:
-    """Derive the V35 frame from a V34 X34J frame: bump version, swap inner marker."""
-    magic, version, codec, raw_len, crc = _HEADER_V2.unpack_from(frame34)
-    payload = frame34[_HEADER_V2.size:]
-    if payload[:4] != b"X34J":
-        raise ValueError("only an X34J payload can be relabelled X35A")
-    return _HEADER_V2.pack(MAGIC, 35, codec, raw_len, crc) + V35_PHASE1_MAGIC + payload[4:]
