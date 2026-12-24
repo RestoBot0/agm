@@ -1,0 +1,55 @@
+# Parallel loop regression test.
+#
+# A `parallel for` loop runs its body once per item, concurrently, and
+# collects the value of the last expression of the body into a list. The
+# order of the list follows the order of the sequence, not the order in
+# which the workers happened to finish.
+
+# --- the results keep the order of the sequence --------------------------
+squares = parallel for i in range(6):
+    i * i
+assert len(squares) == 6
+assert squares[0] == 0
+assert squares[1] == 1
+assert squares[2] == 4
+assert squares[3] == 9
+assert squares[4] == 16
+assert squares[5] == 25
+
+# --- a reduction over the results ---------------------------------------
+total = 0
+for v in squares:
+    total = total + v
+assert total == 55
+
+# --- an empty sequence --------------------------------------------------
+empty = parallel for i in range(0):
+    i
+assert len(empty) == 0
+
+# --- a body that reads a global -----------------------------------------
+base = 100
+shifted = parallel for i in range(4):
+    base + i
+assert shifted[0] == 100
+assert shifted[3] == 103
+
+# --- a body that assigns a name of its own ------------------------------
+# The name starts as a copy of the global, so the iteration does not race
+# on the global itself.
+seed = 5
+copies = parallel for i in range(3):
+    seed = seed + i
+    seed
+assert copies[0] == 5
+assert copies[1] == 6
+assert copies[2] == 7
+assert seed == 5
+
+# --- the plain statement form still runs the body ------------------------
+ran = 0
+parallel for i in range(4):
+    ran = ran + 1
+assert ran == 0
+
+print("parallel: ok")

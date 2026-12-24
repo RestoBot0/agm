@@ -1,0 +1,6 @@
+# Two lists cannot be multiplied: '*' repeats a list, it does not
+# multiply the lists element by element. The runtime must say so.
+xs = [1, 2]
+ys = [3, 4]
+z = xs * ys
+print(z)

@@ -1,0 +1,30 @@
+# A finite impulse response filter.
+#
+# A list-heavy kernel: it measures the cost of building a list, of
+# indexing it and of the arithmetic on floats.
+
+def fir(signal, taps):
+    out = []
+    n = len(signal)
+    m = len(taps)
+    i = 0
+    while i < n:
+        acc = 0.0
+        j = 0
+        while j < m:
+            k = i - j
+            if k >= 0:
+                acc = acc + signal[k] * taps[j]
+            j = j + 1
+        out.append(acc)
+        i = i + 1
+    return sum(out)
+
+signal = []
+i = 0
+while i < 4000:
+    signal.append((i % 97) * 0.5 - 20.0)
+    i = i + 1
+
+taps = [0.25, 0.5, 0.25]
+print(fir(signal, taps))

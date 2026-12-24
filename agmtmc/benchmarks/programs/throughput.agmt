@@ -1,0 +1,19 @@
+# A fixed amount of work, used to measure the speed of the machine.
+#
+# The program prints the number of instructions it executed, so that the
+# runner can turn the wall time into instructions per second.
+
+import agm
+
+def spin(n):
+    total = 0
+    i = 0
+    while i < n:
+        total = total + i * 3 + 1
+        i = i + 1
+    return total
+
+r = spin(300000)
+s = agm.stats()
+print(r)
+print(s["instructions"])

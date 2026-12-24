@@ -1,0 +1,153 @@
+# Virtual machine regression test.
+#
+# This file is about *behaviour*: how functions, closures, defaults,
+# recursion, globals, methods and loop control actually work.
+
+# --- calls, defaults and recursion --------------------------------------
+def add(a, b):
+    return a + b
+
+assert add(2, 3) == 5
+
+def with_default(a, b=10):
+    return a + b
+
+assert with_default(1) == 11
+assert with_default(1, 2) == 3
+
+def fact(n):
+    if n <= 1:
+        return 1
+    return n * fact(n - 1)
+
+assert fact(5) == 120
+
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+assert fib(10) == 55
+
+# --- closures -----------------------------------------------------------
+def make_adder(n):
+    def add_to(x):
+        return x + n
+    return add_to
+
+add5 = make_adder(5)
+assert add5(10) == 15
+assert add5(0) == 5
+
+# A closure writes through to the binding it captured.
+def make_counter():
+    count = 0
+    def bump():
+        global_unused = 0
+        count = count + 1
+        return count
+    return bump
+
+c = make_counter()
+assert c() == 1
+assert c() == 2
+assert c() == 3
+
+# --- globals ------------------------------------------------------------
+gcounter = 0
+
+def bump_global():
+    global gcounter
+    gcounter = gcounter + 1
+    return gcounter
+
+assert bump_global() == 1
+assert bump_global() == 2
+assert gcounter == 2
+
+# --- identity -----------------------------------------------------------
+a = [1, 2]
+b = a
+c2 = [1, 2]
+assert a is b
+assert not (a is c2)
+assert a == c2
+assert None is None
+assert True is not False
+
+# --- collections and methods --------------------------------------------
+xs = [3, 1, 2]
+xs.append(4)
+assert len(xs) == 4
+assert xs[3] == 4
+assert sorted(xs) == [1, 2, 3, 4]
+assert sum(xs) == 10
+assert min(xs) == 1
+assert max(xs) == 4
+
+d = {"one": 1}
+d["two"] = 2
+assert len(d) == 2
+assert d["one"] == 1
+assert "two" in d
+assert "three" not in d
+
+# --- builtins -----------------------------------------------------------
+assert abs(-5) == 5
+assert int("42") == 42
+assert float("2.5") == 2.5
+assert str(7) == "7"
+assert bool(0) is False
+assert bool(1) is True
+assert len("abcd") == 4
+assert type(1) == "int"
+assert type(1.0) == "float"
+assert type("s") == "str"
+assert type([]) == "list"
+
+# --- loop control -------------------------------------------------------
+acc = 0
+for k in range(10):
+    if k == 3:
+        continue
+    if k == 6:
+        break
+    acc = acc + k
+assert acc == 0 + 1 + 2 + 4 + 5
+
+n = 0
+while True:
+    n = n + 1
+    if n == 4:
+        break
+assert n == 4
+
+# --- arithmetic ---------------------------------------------------------
+assert 7 / 2 == 3.5
+assert 7 // 2 == 3
+assert -7 // 2 == -4
+assert 7 % 3 == 1
+assert 2 ** 8 == 256
+assert 1 + 2 * 3 == 7
+assert (1 + 2) * 3 == 9
+assert 2 ** 3 ** 2 == 512
+assert int(3.7) == 3
+assert float(3) == 3.0
+
+# --- list repetition ----------------------------------------------------
+xs = [1, 2]
+assert xs * 3 == [1, 2, 1, 2, 1, 2]
+assert 2 * xs == [1, 2, 1, 2]
+assert xs * 0 == []
+assert xs * 1 == xs
+assert xs * 1 is not xs
+
+# --- strings ------------------------------------------------------------
+s = "AGM"
+assert len(s) == 3
+assert s[0] == "A"
+assert "G" in s
+assert "Z" not in s
+assert "A" + "G" == "AG"
+
+print("vm: ok")

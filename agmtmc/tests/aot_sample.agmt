@@ -1,0 +1,16 @@
+# A small program used by the ahead-of-time test.
+import agm
+
+def square(x):
+    requires x >= 0
+    ensures ret >= 0
+    return x * x
+
+values = [1, 2, 3, 4, 5]
+total = 0
+for v in values:
+    total = total + square(v)
+print("total:", total)
+packed = agm.pack(values)
+print("packed:", len(packed))
+print("roundtrip:", agm.unpack(packed, 5) == values)

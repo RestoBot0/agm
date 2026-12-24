@@ -1,0 +1,6 @@
+# An `ensures` clause that does not hold must stop the program.
+def wrong(x):
+    ensures ret > 100
+    return x
+
+print(wrong(1))

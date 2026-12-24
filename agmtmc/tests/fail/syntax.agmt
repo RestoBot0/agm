@@ -1,0 +1,5 @@
+# A syntax error must be reported with its line, and the program must
+# not run.
+
+def broken(:
+    return 1

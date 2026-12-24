@@ -1,0 +1,24 @@
+# The serial half of the parallel benchmark.
+#
+# The two programs do exactly the same work; the only difference is that
+# this one runs the loop on one thread.
+
+def work(seed, rounds):
+    acc = 0.0
+    i = 0
+    while i < rounds:
+        x = (seed + i) * 0.0001
+        acc = acc + x * x - 0.5 * x
+        i = i + 1
+    return acc
+
+n = 8
+rounds = 120000
+
+serial = 0.0
+i = 0
+while i < n:
+    serial = serial + work(i, rounds)
+    i = i + 1
+
+print(serial)

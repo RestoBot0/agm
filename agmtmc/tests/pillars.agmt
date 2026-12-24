@@ -1,0 +1,84 @@
+# The Four Mathematical Pillars.
+#
+# AGM rests on four ideas: contracts, automatic differentiation, a policy
+# learner that watches the workload, and a reversible wavelet with an
+# adaptive entropy coder. Each pillar has a module in AGMtMC and each of
+# them is exercised here.
+
+import agm
+import math
+import rand
+
+# --- Pillar I: contracts ------------------------------------------------
+def safe_sqrt(x):
+    requires x >= 0
+    ensures ret >= 0
+    return math.sqrt(x)
+
+assert safe_sqrt(16.0) == 4.0
+
+# --- Pillar II: automatic differentiation --------------------------------
+def square(x):
+    return x * x
+
+def cube(x):
+    return x * x * x
+
+def scaled(x):
+    return 3.0 * x * x
+
+assert agm.grad(square, 3.0)[0] == 6.0
+assert agm.grad(cube, 2.0)[0] == 12.0
+assert agm.grad(scaled, 4.0)[0] == 24.0
+
+# The derivative of a constant is zero and of a linear function is one.
+def constant(x):
+    return 7.0
+
+def linear(x):
+    return x + 1.0
+
+assert agm.grad(constant, 5.0)[0] == 0.0
+assert agm.grad(linear, 5.0)[0] == 1.0
+
+# --- Pillar III: the policy learner -------------------------------------
+stats = agm.stats()
+assert stats["contracts"] is True
+assert stats["tier"] == 0 or stats["tier"] == 1
+assert stats["policy_measurements"] >= 0
+assert stats["specialised_functions"] >= 0
+
+# --- Pillar IV: reversible wavelet and adaptive range coding -----------
+original = [3, 1, 4, 1, 5, 9, 2, 6]
+packed = agm.pack(original)
+assert len(packed) > 0
+assert agm.unpack(packed, 8) == original
+
+# The coder is reversible for every shape of input.
+assert agm.unpack(agm.pack([]), 0) == []
+assert agm.unpack(agm.pack([0]), 1) == [0]
+assert agm.unpack(agm.pack([-7, 0, 7]), 3) == [-7, 0, 7]
+assert agm.unpack(agm.pack([1000000, -1000000]), 2) == [1000000, -1000000]
+
+# A smooth signal compresses well, because the wavelet turns it into
+# mostly-zero coefficients.
+smooth = []
+i = 0
+while i < 2000:
+    smooth.append(i * 2)
+    i = i + 1
+smooth_packed = agm.pack(smooth)
+assert len(smooth_packed) < len(smooth) * 2
+assert agm.unpack(smooth_packed, 2000) == smooth
+
+# A pseudo-random signal does not.
+rand.seed(20240101)
+noise = []
+i = 0
+while i < 500:
+    noise.append(rand.next() % 1000)
+    i = i + 1
+noise_packed = agm.pack(noise)
+assert agm.unpack(noise_packed, 500) == noise
+
+print("pillars: ok")
