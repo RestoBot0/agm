@@ -1,0 +1,140 @@
+# AGMtMC
+
+AGMtMC is the compiled/interpreted hybrid of the [AGM](../README.md) project.
+It carries the Four Mathematical Pillars of AGM into a language that can be
+run either on a bytecode machine or as a program that was compiled ahead of
+time.
+
+```python
+# hello.agmt
+def greet(name):
+    requires len(name) > 0
+    ensures ret != ""
+    return "hello, " + name
+
+print(greet("AGM"))
+```
+
+```sh
+agmtmc run hello.agmt          # on the bytecode machine
+agmtmc build hello.agmt -o hello   # ahead of time, to a native program
+```
+
+## The four pillars
+
+| Pillar | In AGMtMC |
+|--------|-----------|
+| I - contracts | `requires` and `ensures` clauses, checked on every call |
+| II - automatic differentiation | `agm.grad`, dual numbers carried through the arithmetic |
+| III - a policy learner | a recursive-least-squares filter that chooses the execution tier |
+| IV - a reversible wavelet | `agm.pack` and `agm.unpack` |
+
+The pillars are documented in [docs/PILLARS.md](docs/PILLARS.md).
+
+## Building
+
+```sh
+cd agmtmc
+make            # builds bin/agmtmc
+make runtime    # builds lib/libagmtmc_rt.a, used by `agmtmc build`
+make test       # runs the test suite
+make bench      # runs the benchmarks and rewrites benchmarks/RESULTS.md
+```
+
+The build needs a C11 compiler, POSIX threads and libm. Nothing else.
+
+`make runtime` is optional. When `lib/libagmtmc_rt.a` exists, `agmtmc
+build` links the generated program against that archive; when it does
+not, the runtime is compiled from source instead. The program that comes
+out is the same either way.
+
+## The command line
+
+```
+agmtmc run <file.agmt> [--entry NAME] [--stats]   run a program
+agmtmc build <file.agmt> -o <out>                 compile ahead of time
+agmtmc check <file.agmt>                          parse and compile only
+agmtmc dump <file.agmt>                           print the bytecode
+agmtmc repl                                       interactive session
+agmtmc test <file.agmt>...                        run test files
+agmtmc version
+```
+
+## The reader
+
+`agmtmc repl` is a session on the bytecode machine. It keeps one module
+and one context for the whole session, so a name that a line defines is
+still defined in the lines that follow, and a line is executed once and
+only once.
+
+```python
+agmtmc> x = 41
+agmtmc> x + 1
+42
+agmtmc> def twice(n):
+   ...:     return n * 2
+   ...:
+agmtmc> twice(x)
+82
+```
+
+A block that is not finished is not an error: the reader asks for the
+next line until the block is complete. An expression shows its value,
+the way a reader is expected to.
+
+## What the machine measures
+
+`agm.stats()` reports what the run did: the instructions the machine
+executed, the calls it made, the wall-clock time and the decisions the
+policy learner took. The instruction counter counts the work once, so
+the serial and the parallel form of the same work report the same
+number. The full list of keys is in
+[docs/SPECIFICATION.md](docs/SPECIFICATION.md#7-the-agm-module).
+
+## The documentation
+
+| Document | What it holds |
+|----------|---------------|
+| [docs/SPECIFICATION.md](docs/SPECIFICATION.md) | the language: lexical structure, types, expressions, statements |
+| [docs/SEMANTICS.md](docs/SEMANTICS.md) | the execution model: the machine, the tiers, the ahead-of-time path |
+| [docs/CONTRACTS.md](docs/CONTRACTS.md) | the contract system, and what a contract is not |
+| [docs/PILLARS.md](docs/PILLARS.md) | the Four Mathematical Pillars |
+| [benchmarks/RESULTS.md](benchmarks/RESULTS.md) | the measured numbers, and how to reproduce them |
+
+## What the language does not do
+
+It is worth being clear about the edges:
+
+* **The contracts are run-time checks, not proofs.** AGMtMC verifies a
+  property for every call that happens. It does not discharge a proof
+  obligation ahead of time the way a compiler in the style of Rattle does.
+* **The ahead-of-time path embeds bytecode, not machine code.** A native
+  AGMtMC program skips the lexer, the parser and the compiler, and then
+  runs on the same virtual machine. It does not execute native code.
+* **The specialised tier is a dispatch shape, not a compiler.** It folds
+  the constant operand of a binary operation into the operation. It does
+  not change what the program computes.
+* **A `parallel for` loop copies the globals it reads.** A name that the
+  body writes to is local to the iteration, unless the body declares it
+  `global`. There is no synchronised reduction.
+
+## The tests
+
+`tests/run_tests.py` runs everything:
+
+* the language tests under `tests/`;
+* the negative tests under `tests/fail/`, which must be rejected with the
+  right message;
+* an ahead-of-time build of `tests/aot_sample.agmt`, whose output and exit
+  status must match the interpreter;
+* a session on the reader, which must keep its names, run a block of
+  several lines and show the value of an expression;
+* the instruction counters of `tests/count_serial.agmt` and
+  `tests/count_parallel.agmt`, which must agree: the work is counted
+  once, whether it runs on one thread or on several;
+* every example under `examples/`.
+
+```sh
+cd agmtmc
+make && python3 tests/run_tests.py
+```

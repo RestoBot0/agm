@@ -1,0 +1,25 @@
+# Automatic differentiation.
+#
+# `agm.grad` replays a function with dual numbers and reads the derivative
+# that the runtime accumulated. No annotation is needed: the same function
+# is used for values and for derivatives.
+
+import agm
+
+def polynomial(x):
+    return 3.0 * x * x * x - 2.0 * x * x + x - 7.0
+
+def sin_scaled(x):
+    return 2.0 * x * x
+
+print("p(2)          =", polynomial(2.0))
+print("p'(2)         =", agm.grad(polynomial, 2.0)[0])
+print("(p^2)'(2)     =", agm.grad(polynomial, 2.0)[0] * polynomial(2.0))
+
+# The gradient of a function of several variables is a vector: one partial
+# derivative per argument.
+def plane(x, y):
+    return 3.0 * x + 4.0 * y
+
+grad = agm.grad(plane, 2.0, 5.0)
+print("plane'(2, 5)  =", grad[0], grad[1])

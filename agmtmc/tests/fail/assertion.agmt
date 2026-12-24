@@ -1,0 +1,2 @@
+# A false assertion must stop the program.
+assert 1 == 2

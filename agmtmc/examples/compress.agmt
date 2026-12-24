@@ -1,0 +1,33 @@
+# Reversible wavelet compression.
+#
+# `agm.pack` decorrelates a sequence of integers with a reversible integer
+# wavelet and codes the coefficients with an adaptive range coder. The
+# transform is exact, so `agm.unpack` gives the original sequence back,
+# bit for bit.
+
+import agm
+
+def ramp(n):
+    out = []
+    i = 0
+    while i < n:
+        out.append(i * 3 + (i % 5))
+        i = i + 1
+    return out
+
+signal = ramp(4000)
+packed = agm.pack(signal)
+
+print("samples      :", len(signal))
+print("packed bytes :", len(packed))
+print("bytes/sample :", len(packed) / len(signal))
+print("round trip   :", agm.unpack(packed, len(signal)) == signal)
+
+# A signal that does not compress still round-trips.
+noise = []
+i = 0
+while i < 200:
+    noise.append((i * 7919) % 1009 - 500)
+    i = i + 1
+noise_packed = agm.pack(noise)
+print("noise round trip:", agm.unpack(noise_packed, len(noise)) == noise)

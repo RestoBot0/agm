@@ -1,0 +1,26 @@
+# Parallel loops.
+#
+# `parallel for` runs its body once per item on several worker threads and
+# collects the value of the last expression of the body into a list. The
+# order of the list follows the order of the sequence.
+
+def shade(pixel):
+    requires pixel >= 0
+    ensures ret >= 0
+    return pixel * pixel
+
+pixels = []
+i = 0
+while i < 4096:
+    pixels.append(i % 251)
+    i = i + 1
+
+shaded = parallel for p in pixels:
+    shade(p)
+
+total = 0
+for v in shaded:
+    total = total + v
+
+print("pixels :", len(pixels))
+print("sum    :", total)

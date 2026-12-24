@@ -1,0 +1,7 @@
+# A `requires` clause that does not hold must stop the program.
+def half(x):
+    requires x > 0
+    return x // 2
+
+print(half(10))
+print(half(-4))

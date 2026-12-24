@@ -1,0 +1,6 @@
+# The smallest AGMtMC program that says something.
+#
+#   agmtmc run examples/hello.agmt
+#   agmtmc build examples/hello.agmt -o hello && ./hello
+
+print("hello, AGM")

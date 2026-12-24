@@ -1,0 +1,22 @@
+# FizzBuzz, the traditional first program.
+#
+# It also shows the shape of an AGMtMC function: a `def`, a loop and an
+# early return.
+
+def fizzbuzz(n):
+    out = []
+    i = 1
+    while i <= n:
+        if i % 15 == 0:
+            out.append("FizzBuzz")
+        elif i % 3 == 0:
+            out.append("Fizz")
+        elif i % 5 == 0:
+            out.append("Buzz")
+        else:
+            out.append(str(i))
+        i = i + 1
+    return out
+
+for line in fizzbuzz(15):
+    print(line)

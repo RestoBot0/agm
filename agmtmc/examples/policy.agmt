@@ -1,0 +1,31 @@
+# The runtime policy learner.
+#
+# AGMtMC measures the workload in windows of execution and feeds the
+# measurements to a recursive-least-squares filter - the same filter the
+# AGM image codecs use to follow a slowly changing signal. The filter
+# predicts the cost of both execution tiers and the runtime keeps the
+# cheaper one.
+
+import agm
+
+def burn(n):
+    total = 0
+    i = 0
+    while i < n:
+        total = total + i * i
+        i = i + 1
+    return total
+
+# Enough work to give the learner several measurements.
+rounds = 0
+while rounds < 12:
+    burn(4000)
+    rounds = rounds + 1
+
+stats = agm.stats()
+print("measurements   :", stats["policy_measurements"])
+print("current tier   :", stats["tier_name"])
+print("specialised    :", stats["specialised_functions"])
+print("generic cost   :", stats["generic_cost"])
+print("special cost   :", stats["specialised_cost"])
+print("instructions   :", stats["instructions"])

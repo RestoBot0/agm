@@ -1,0 +1,3 @@
+# A name that was never bound must be reported, not silently read as
+# None.
+print(undefined_name)

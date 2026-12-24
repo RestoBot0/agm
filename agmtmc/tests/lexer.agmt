@@ -1,0 +1,115 @@
+# Lexer and parser regression test.
+#
+# Every construct here is about *syntax*: literals, operators, layout,
+# comments, nesting and the error-free parsing of every statement form.
+
+# --- literals -----------------------------------------------------------
+i = 42
+neg = -17
+f = 3.5
+exp = 1e3
+hexish = 1_000
+s = "double"
+s2 = 'single'
+t = True
+f2 = False
+n = None
+
+assert i == 42
+assert neg == -17
+assert f == 3.5
+assert exp == 1000.0
+assert hexish == 1000
+assert s == "double"
+assert s2 == "single"
+assert t is True
+assert f2 is False
+assert n is None
+
+# --- strings ------------------------------------------------------------
+esc = "a\tb\nc\\d\"e"
+assert len(esc) == 9
+assert esc[0] == "a"
+assert "b" in esc
+
+# --- operators ----------------------------------------------------------
+assert 1 + 2 == 3
+assert 5 - 2 == 3
+assert 3 * 4 == 12
+assert 7 / 2 == 3.5
+assert 7 // 2 == 3
+assert 7 % 3 == 1
+assert 2 ** 10 == 1024
+assert -3 + 1 == -2
+assert not True is False
+assert 1 < 2 and 2 <= 2 and 3 > 2 and 3 >= 3
+assert 1 == 1 and 1 != 2
+assert True or False
+assert (1 == 1) and not (1 == 2)
+
+# --- collections --------------------------------------------------------
+lst = [1, 2, 3]
+dct = {"a": 1, "b": 2}
+tup = (1, 2, 3)
+assert len(lst) == 3
+assert lst[0] == 1
+assert lst[-1] == 3
+assert dct["a"] == 1
+assert "b" in dct
+assert tup[2] == 3
+assert len(tup) == 3
+
+# --- indexing and slicing by assignment ---------------------------------
+lst[0] = 99
+assert lst[0] == 99
+dct["c"] = 3
+assert dct["c"] == 3
+
+# --- layout -------------------------------------------------------------
+# Nested blocks must line up; the parser measures the indentation of every
+# logical line before it discards the leading whitespace.
+if True:
+    a = 1
+    if True:
+        b = 2
+        if True:
+            c = 3
+assert a == 1 and b == 2 and c == 3
+
+# Comments are ignored, including comment-only lines.
+# a comment on its own line
+x = 1  # a trailing comment
+# another comment
+assert x == 1
+
+# --- statement forms ----------------------------------------------------
+total = 0
+for k in range(5):
+    if k == 2:
+        continue
+    if k == 4:
+        break
+    total = total + k
+assert total == 4
+
+counter = 0
+while counter < 3:
+    counter = counter + 1
+assert counter == 3
+
+def noop():
+    pass
+noop()
+
+# --- conditional expressions -------------------------------------------
+assert (1 if True else 2) == 1
+assert (1 if False else 2) == 2
+assert (1 + 1 if 1 == 1 else 0) == 2
+
+# --- names are case sensitive ------------------------------------------
+Apple = 1
+apple = 2
+assert Apple == 1 and apple == 2
+assert Apple != apple
+
+print("lexer/parser: ok")

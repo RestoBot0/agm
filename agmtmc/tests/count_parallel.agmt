@@ -1,0 +1,34 @@
+# The parallel half of the instruction-count regression.
+#
+# It does exactly the same work as `count_serial.agmt`, but the eight
+# calls run on the worker threads of a `parallel for` loop. The machine
+# counts the instructions of the workers exactly once, so the reported
+# number stays close to the serial one.
+
+import agm
+
+def work(seed, rounds):
+    acc = 0.0
+    i = 0
+    while i < rounds:
+        x = (seed + i) * 0.0001
+        acc = acc + x * x - 0.5 * x
+        i = i + 1
+    return acc
+
+n = 8
+rounds = 2000
+
+results = parallel for i in range(n):
+    work(i, rounds)
+
+total = 0.0
+i = 0
+while i < len(results):
+    total = total + results[i]
+    i = i + 1
+
+s = agm.stats()
+print("instructions:", s["instructions"])
+print("calls:", s["calls"])
+print("counts: ok")

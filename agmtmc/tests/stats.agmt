@@ -1,0 +1,38 @@
+# The instruction statistics.
+#
+# `agm.stats()` reports what the machine did: the number of instructions
+# it executed, the number of calls it made, the wall-clock time and the
+# decisions the policy learner took. The counters must move while the
+# program runs, and they must not move when nothing happens.
+
+import agm
+
+before = agm.stats()
+if before["instructions"] < 0:
+    assert false
+if before["calls"] < 0:
+    assert false
+if before["seconds"] < 0.0:
+    assert false
+
+def burn(n):
+    total = 0
+    i = 0
+    while i < n:
+        total = total + i * i
+        i = i + 1
+    return total
+
+assert burn(2000) > 0
+
+after = agm.stats()
+if after["instructions"] <= before["instructions"]:
+    assert false
+if after["calls"] <= before["calls"]:
+    assert false
+
+# The tier names are known.
+if after["tier_name"] != "generic" and after["tier_name"] != "specialised":
+    assert false
+
+print("stats: ok")

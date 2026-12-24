@@ -22,8 +22,12 @@ dist/
 # Benchmark scratch outputs (keep CSV/JSON/Markdown reports tracked)
 benchmarks/output/
 *.agm
-*.agmt
 *.tmp
+
+# AGMtMC: the `.agmt` sources are tracked, the build output is not.
+agmtmc/bin/
+agmtmc/build/
+agmtmc/lib/
 
 # OS / editor noise
 .DS_Store

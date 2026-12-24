@@ -1,0 +1,30 @@
+# Contracts in use.
+#
+# A `requires` clause states what a function needs, an `ensures` clause
+# states what it promises. Both are checked every time the function runs,
+# in the interpreter and in an ahead-of-time build alike.
+
+def divide(numerator, denominator):
+    requires denominator != 0
+    ensures ret * denominator == numerator
+    return numerator // denominator
+
+def temperature(celsius):
+    requires celsius >= -273.15
+    ensures ret >= -459.67
+    return celsius * 9.0 / 5.0 + 32.0
+
+print("divide(84, 2) =", divide(84, 2))
+print("temperature(21.0) =", temperature(21.0))
+
+# The contract of a closure may mention a captured variable.
+def scaled_by(factor):
+    requires factor > 0
+    def scale(value):
+        requires value >= 0
+        ensures ret == value * factor
+        return value * factor
+    return scale
+
+triple = scaled_by(3)
+print("triple(14) =", triple(14))

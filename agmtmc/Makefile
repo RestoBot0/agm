@@ -1,0 +1,67 @@
+# AGMtMC — build, test and benchmark.
+#
+#   make            build bin/agmtmc
+#   make test       run the language test suite
+#   make bench      run the benchmark suite (writes benchmarks/RESULTS.md)
+
+CC      ?= cc
+CFLAGS  ?= -O2 -std=c11 -Wall -Wextra -Werror -fPIC -D_GNU_SOURCE
+DEPFLAGS := -MMD -MP
+PYTHON  ?= python3
+ROOT    := $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
+SRC     := $(ROOT)/src
+BUILD   := $(ROOT)/build
+BIN     := $(ROOT)/bin/agmtmc
+
+CORE_SRC := src/aot.c src/value.c src/arith.c src/lexer.c src/parser.c src/compile.c \
+            src/vm.c src/contract.c src/rls.c src/modules.c src/ad.c src/wave.c src/ast.c \
+            src/tier.c
+CORE_OBJ := $(patsubst src/%.c,$(BUILD)/%.o,$(CORE_SRC))
+
+# Runtime pieces linked into natively compiled AGMtMC programs.
+RT_SRC  := src/value.c src/arith.c src/vm.c src/contract.c src/rls.c \
+           src/modules.c src/ad.c src/wave.c src/ast.c src/tier.c src/rt_main.c
+RT_OBJ  := $(patsubst src/%.c,$(BUILD)/rt_%.o,$(RT_SRC))
+RUNTIME := $(ROOT)/lib/libagmtmc_rt.a
+
+.PHONY: all clean test bench check runtime
+
+all: $(BIN)
+
+$(BUILD) $(ROOT)/bin:
+	mkdir -p $@
+
+$(BUILD)/%.o: src/%.c | $(BUILD)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -DAGMTMC_SRC_DIR='"$(SRC)"' \
+	      -DAGMTMC_ROOT_DIR='"$(ROOT)"' -c $< -o $@
+
+$(BUILD)/rt_%.o: src/%.c | $(BUILD)
+	$(CC) $(CFLAGS) $(DEPFLAGS) -DAGMTMC_SRC_DIR='"$(SRC)"' \
+	      -DAGMTMC_ROOT_DIR='"$(ROOT)"' -c $< -o $@
+
+$(BIN): $(CORE_OBJ) $(BUILD)/main.o | $(ROOT)/bin
+	$(CC) $(CFLAGS) -o $@ $(CORE_OBJ) $(BUILD)/main.o -lm -lpthread
+
+# The runtime archive lets a generated program be linked without rebuilding
+# the runtime every time.
+runtime: $(RUNTIME)
+
+$(RUNTIME): $(RT_OBJ)
+	@mkdir -p $(ROOT)/lib
+	$(AR) rcs $@ $(RT_OBJ)
+
+test: $(BIN)
+	$(PYTHON) $(ROOT)/tests/run_tests.py
+
+check: $(BIN)
+	$(BIN) check $(ROOT)/examples/hello.agmt
+
+bench: $(BIN)
+	$(PYTHON) $(ROOT)/benchmarks/run_benchmarks.py
+
+clean:
+	rm -rf $(BUILD) $(ROOT)/bin $(ROOT)/lib
+
+# Header dependencies: every object rebuilds when agmtmc.h changes, so a
+# changed struct layout never mixes old and new translation units.
+-include $(wildcard $(BUILD)/*.d)

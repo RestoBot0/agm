@@ -1,0 +1,27 @@
+# The parallel half of the parallel benchmark.
+#
+# The same work as `parallel_serial.agmt`, but spread over the worker
+# threads. The two programs must print the same answer.
+
+def work(seed, rounds):
+    acc = 0.0
+    i = 0
+    while i < rounds:
+        x = (seed + i) * 0.0001
+        acc = acc + x * x - 0.5 * x
+        i = i + 1
+    return acc
+
+n = 8
+rounds = 120000
+
+results = parallel for i in range(n):
+    work(i, rounds)
+
+total = 0.0
+i = 0
+while i < len(results):
+    total = total + results[i]
+    i = i + 1
+
+print(total)

@@ -1,0 +1,7 @@
+# Several `requires` clauses are one clause that combines them with
+# `and`, so the first one is checked as well.
+def rectangle(w, h):
+    requires w > 0
+    requires h > 0
+    return w * h
+print(rectangle(0, 4))
