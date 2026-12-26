@@ -1,0 +1,8 @@
+# A postcondition that does not hold stops the program, at the line of
+# the return that broke it.
+
+def wrong(x):
+    ensures ret > 100
+    return x
+
+print(wrong(1))

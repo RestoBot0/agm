@@ -3,8 +3,7 @@
 AGMtMC is the compiled/interpreted hybrid of the AGM project. A program
 is written once and runs either on the bytecode machine (instant start) or
 as a natively compiled program (peak speed). The two paths have the same
-semantics; only the work that happens before the first instruction
-differs.
+semantics; only the way the work is carried out differs.
 
 This document is the language reference. It describes what a program means,
 not how the machine implements it - the execution model is in

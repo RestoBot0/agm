@@ -1,0 +1,48 @@
+# The contracts of a function are checked on every call, the way the
+# interpreter checks them: the precondition before the body runs, the
+# postcondition after it returns.
+
+def half(x):
+    requires x >= 0
+    ensures ret >= 0
+    return x // 2
+
+def scaled_by(factor):
+    requires factor > 0
+    def scale(value):
+        requires value >= 0
+        ensures ret == value * factor
+        return value * factor
+    return scale
+
+def with_default(x, y = 10):
+    requires x > 0
+    ensures ret > 0
+    return x + y
+
+def nonzero(x):
+    requires not (x == 0)
+    ensures ret == 10
+    return 10 // x
+
+def bounded(x):
+    requires x > 0 and x < 100
+    ensures ret > 0
+    return x * 2
+
+print(half(8))
+print(half(0))
+print(half(2))
+
+double = scaled_by(3)
+print(double(5))
+print(double(0))
+
+print(with_default(1))
+print(with_default(5, 1))
+
+print(nonzero(4))
+print(nonzero(1))
+
+print(bounded(50))
+print(bounded(1))

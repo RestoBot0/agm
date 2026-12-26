@@ -1,0 +1,9 @@
+# A contract may not call a function, index a collection, build a
+# collection or read an attribute. Those forms are refused, with the
+# line of the contract.
+
+def f(x):
+    requires len(x) > 0
+    return x
+
+print(f(1))

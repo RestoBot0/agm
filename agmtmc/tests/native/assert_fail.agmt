@@ -1,0 +1,9 @@
+# An assertion that does not hold stops the program, and the message
+# names the line it stood on.
+
+def checked(x):
+    assert x > 0
+    return x * 2
+
+print(checked(3))
+print(checked(-1))

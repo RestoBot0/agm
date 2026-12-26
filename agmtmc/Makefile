@@ -15,7 +15,7 @@ BIN     := $(ROOT)/bin/agmtmc
 
 CORE_SRC := src/aot.c src/value.c src/arith.c src/lexer.c src/parser.c src/compile.c \
             src/vm.c src/contract.c src/rls.c src/modules.c src/ad.c src/wave.c src/ast.c \
-            src/tier.c
+            src/tier.c src/native.c src/x64.c src/native_elf.c
 CORE_OBJ := $(patsubst src/%.c,$(BUILD)/%.o,$(CORE_SRC))
 
 # Runtime pieces linked into natively compiled AGMtMC programs.
@@ -24,16 +24,23 @@ RT_SRC  := src/value.c src/arith.c src/vm.c src/contract.c src/rls.c \
 RT_OBJ  := $(patsubst src/%.c,$(BUILD)/rt_%.o,$(RT_SRC))
 RUNTIME := $(ROOT)/lib/libagmtmc_rt.a
 
-.PHONY: all clean test bench check runtime
+# The native backend needs a runtime library that the generated program
+# loads when it starts. It is built from the sources of AGMtMC itself.
+NATIVE_RT_SRC := src/value.c src/arith.c src/vm.c src/contract.c src/rls.c \
+                 src/modules.c src/ad.c src/wave.c src/ast.c src/tier.c src/native_rt.c
+RUNTIME_SO := $(ROOT)/lib/libagmtmc_rt.so
+
+.PHONY: all clean test bench check runtime runtime-so
 
 all: $(BIN)
 
-$(BUILD) $(ROOT)/bin:
+$(BUILD) $(ROOT)/bin $(ROOT)/lib:
 	mkdir -p $@
 
 $(BUILD)/%.o: src/%.c | $(BUILD)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -DAGMTMC_SRC_DIR='"$(SRC)"' \
-	      -DAGMTMC_ROOT_DIR='"$(ROOT)"' -c $< -o $@
+	      -DAGMTMC_ROOT_DIR='"$(ROOT)"' \
+	      -DAGMTMC_RUNTIME_PATH='"$(ROOT)/lib"' -c $< -o $@
 
 $(BUILD)/rt_%.o: src/%.c | $(BUILD)
 	$(CC) $(CFLAGS) $(DEPFLAGS) -DAGMTMC_SRC_DIR='"$(SRC)"' \
@@ -42,15 +49,22 @@ $(BUILD)/rt_%.o: src/%.c | $(BUILD)
 $(BIN): $(CORE_OBJ) $(BUILD)/main.o | $(ROOT)/bin
 	$(CC) $(CFLAGS) -o $@ $(CORE_OBJ) $(BUILD)/main.o -lm -lpthread
 
+# The shared library the native programs load.
+$(RUNTIME_SO): $(NATIVE_RT_SRC) | $(ROOT)/lib
+	$(CC) $(CFLAGS) -shared -Wl,-soname,libagmtmc_rt.so -o $@ $(NATIVE_RT_SRC) \
+	      -lm -lpthread
+
 # The runtime archive lets a generated program be linked without rebuilding
 # the runtime every time.
-runtime: $(RUNTIME)
+runtime: $(RUNTIME) $(RUNTIME_SO)
+
+runtime-so: $(RUNTIME_SO)
 
 $(RUNTIME): $(RT_OBJ)
 	@mkdir -p $(ROOT)/lib
 	$(AR) rcs $@ $(RT_OBJ)
 
-test: $(BIN)
+test: $(BIN) $(RUNTIME_SO)
 	$(PYTHON) $(ROOT)/tests/run_tests.py
 
 check: $(BIN)

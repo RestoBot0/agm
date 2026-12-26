@@ -1,0 +1,37 @@
+# The boolean operators.
+print(True and False)
+print(True or False)
+print(False and True)
+print(False or True)
+print(True and 3)
+print(0 or "fallback")
+print(None or 0)
+print(1 and 2)
+
+# The comparisons.
+print(1 == 1)
+print(1 != 1)
+print(1 < 2)
+print(2 <= 2)
+print(3 > 4)
+print(3 >= 3)
+
+# The truth of the values.
+if 0:
+    print("zero is true")
+else:
+    print("zero is false")
+
+if "":
+    print("empty is true")
+else:
+    print("empty is false")
+
+if []:
+    print("empty list is true")
+else:
+    print("empty list is false")
+
+# The conditional expression.
+x = 5
+print("big" if x > 3 else "small")

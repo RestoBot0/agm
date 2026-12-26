@@ -75,8 +75,11 @@ The exit status is 1 and nothing after the failure runs.
   sees the captured bindings of that closure.
 
 Contracts are checked in the bytecode machine and in the native program
-alike: the contract travels with the compiled module, so a native
-program checks exactly the same clauses at exactly the same moments.
+alike: the native backend writes the check into the code of the
+function, so a native program checks exactly the same clauses at
+exactly the same moments. A precondition that does not hold is
+reported at the line of the call that broke it, and a postcondition at
+the line of the return that broke it, in both tiers.
 
 ## 5. The difference between a contract and a proof
 

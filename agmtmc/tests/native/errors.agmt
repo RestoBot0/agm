@@ -1,0 +1,6 @@
+# A failure names the place it happened, the way the interpreter names
+# it: the path of the program, the line and the reason.
+
+x = 1
+y = 0
+print(x / y)

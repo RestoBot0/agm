@@ -1,0 +1,547 @@
+/* The native runtime library.
+ *
+ * The generated program calls into this library for everything that is
+ * not a machine instruction: arithmetic that may overflow, containers,
+ * printing and the pillars. The library is built from the sources of
+ * AGMtMC itself, so the two tiers share one implementation of the
+ * language and one implementation of every pillar.
+ */
+#include "agmtmc.h"
+#include "native_abi.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* The context the library uses for the builtins and for the errors. */
+static AgmCtx *g_ctx = NULL;
+
+static AgmCtx *ctx(void) {
+    if (!g_ctx) g_ctx = agmt_ctx_new();
+    return g_ctx;
+}
+
+/* --------------------------------------------------------------- values */
+
+static AgmRaw to_raw(AgmValue v) {
+    AgmRaw r;
+    r.p = v.u.i;
+    r.t = (uint64_t)v.t;
+    return r;
+}
+
+static AgmValue from_raw(AgmRaw r) {
+    AgmValue v;
+    memset(&v, 0, sizeof(v));
+    v.u.i = (int64_t)r.p;
+    v.t = (AgmType)r.t;
+    return v;
+}
+
+/* The path of the program. The generated program hands it over when it
+ * starts, so that a failure names the place it happened, the way the
+ * interpreter names it. */
+static const char *agm_rt_path = "the program";
+
+void agm_rt_set_path(const char *path) {
+    if (path && *path) agm_rt_path = path;
+}
+
+/* Reports a failure and stops the program, the way the interpreter does. */
+void agm_rt_fail_msg(const char *msg) {
+    fprintf(stderr, "agmtmc: %s\n", msg ? msg : "the program failed");
+    fflush(stderr);
+    exit(1);
+}
+
+/* Reports a failure at a line of the program. */
+void agm_rt_fail_at(int line, const char *msg) {
+    const char *text = msg ? msg : "the program failed";
+    if (line > 0)
+        fprintf(stderr, "agmtmc: %s: line %d: %s\n", agm_rt_path, line, text);
+    else
+        fprintf(stderr, "agmtmc: %s: %s\n", agm_rt_path, text);
+    fflush(stderr);
+    exit(1);
+}
+
+/* Reports an arithmetic failure. The runtime has already said what
+ * went wrong; this adds the place it went wrong at. */
+void agm_rt_fail_arith(const char *reason, int line) {
+    fprintf(stderr, "agmtmc: %s\n", reason ? reason : "arithmetic error");
+    fflush(stderr);
+    agm_rt_fail_at(line, "arithmetic error");
+}
+
+void agm_rt_exit(int code) {
+    fflush(stdout);
+    exit(code);
+}
+
+/* The memory of the native program. */
+void *agm_rt_alloc_env(int32_t ncells, int32_t ndefaults) {
+    size_t n = (size_t)ncells * 8 + (size_t)ndefaults * 16;
+    void *p = agmt_xmalloc(n ? n : 16);
+    memset(p, 0, n ? n : 16);
+    return p;
+}
+
+void *agm_rt_new_cell(void) {
+    AgmRaw *c = agmt_xmalloc(sizeof(AgmRaw));
+    c->p = 0;
+    c->t = NT_NIL;
+    return c;
+}
+
+AgmRaw agm_rt_str_new(const char *bytes, int64_t len) {
+    return to_raw(agm_strn(bytes ? bytes : "", (size_t)(len < 0 ? 0 : len)));
+}
+
+/* The rest of the language. */
+AgmRaw agm_rt_not(AgmRaw a) {
+    AgmValue v = from_raw(a);
+    return to_raw(agm_bool(!agm_truthy(v)));
+}
+
+AgmRaw agm_rt_contains(AgmRaw container, AgmRaw item) {
+    AgmValue c = from_raw(container);
+    AgmValue it = from_raw(item);
+    int found = 0;
+    if (c.t == AGM_STR || c.t == AGM_BYTES) {
+        if (it.t == AGM_STR || it.t == AGM_BYTES) {
+            found = 0;
+            if (it.u.str->len == 0) found = 1;
+            else if (it.u.str->len <= c.u.str->len) {
+                for (size_t i = 0; i + it.u.str->len <= c.u.str->len; i++)
+                    if (memcmp(c.u.str->p + i, it.u.str->p, it.u.str->len) == 0) {
+                        found = 1;
+                        break;
+                    }
+            }
+        }
+    } else if (c.t == AGM_LIST) {
+        for (size_t i = 0; i < c.u.list->len; i++)
+            if (agm_equals(c.u.list->items[i], it)) { found = 1; break; }
+    } else if (c.t == AGM_TUPLE) {
+        for (size_t i = 0; i < c.u.tuple->len; i++)
+            if (agm_equals(c.u.tuple->items[i], it)) { found = 1; break; }
+    } else if (c.t == AGM_DICT) {
+        AgmValue out;
+        found = agm_dict_get(c, it, &out) ? 1 : 0;
+    }
+    return to_raw(agm_bool(found));
+}
+
+AgmRaw agm_rt_identical(AgmRaw a, AgmRaw b) {
+    return to_raw(agm_bool(agm_identical(from_raw(a), from_raw(b))));
+}
+
+AgmRaw agm_rt_range_args(AgmRaw *args, int n) {
+    int64_t start = 0, stop = 0, step = 1;
+    if (n == 1) stop = agm_as_int(from_raw(args[0]));
+    else if (n >= 2) {
+        start = agm_as_int(from_raw(args[0]));
+        stop = agm_as_int(from_raw(args[1]));
+    }
+    if (n >= 3) {
+        step = agm_as_int(from_raw(args[2]));
+        if (step == 0) step = 1;
+    }
+    return agm_rt_range(start, stop, step);
+}
+
+/* The builtins of the standard library. The name of the symbol is
+ * written out, because the compiler asks for it by name: the prefix
+ * alone does not tell the module the builtin comes from. */
+#define BUILTIN(sym, call)                                          \
+    AgmRaw agm_rt_##sym(AgmRaw *args, int n) {                      \
+        AgmValue *a = (AgmValue *)args;                             \
+        return to_raw(call(ctx(), a, n));                           \
+    }
+BUILTIN(math_sin, agm_math_sin)
+BUILTIN(math_cos, agm_math_cos)
+BUILTIN(math_tan, agm_math_tan)
+BUILTIN(math_sqrt, agm_math_sqrt)
+BUILTIN(math_exp, agm_math_exp)
+BUILTIN(math_log, agm_math_log)
+BUILTIN(math_pow, agm_math_pow)
+BUILTIN(math_floor, agm_math_floor)
+BUILTIN(math_ceil, agm_math_ceil)
+
+AgmRaw agm_rt_math_pi(AgmRaw *args, int n) {
+    (void)args; (void)n;
+    return to_raw(agm_float(3.14159265358979323846));
+}
+
+AgmRaw agm_rt_math_e(AgmRaw *args, int n) {
+    (void)args; (void)n;
+    return to_raw(agm_float(2.71828182845904523536));
+}
+
+BUILTIN(time_now, agm_time_now)
+BUILTIN(time_clock, agm_time_clock)
+BUILTIN(rand_seed, agm_rand_seed)
+BUILTIN(rand_next, agm_rand_next)
+BUILTIN(rand_uniform, agm_rand_uniform)
+
+/* ----------------------------------------------------------- arithmetic */
+
+#define ARITH(name, call)                                        \
+    AgmRaw agm_rt_##name(AgmRaw a, AgmRaw b, int line) {         \
+        AgmValue va = from_raw(a), vb = from_raw(b), out;        \
+        if (!call(va, vb, &out)) agm_rt_fail_at(line, "arithmetic error"); \
+        return to_raw(out);                                      \
+    }
+
+ARITH(add, agm_add)
+ARITH(sub, agm_sub)
+ARITH(mul, agm_mul)
+ARITH(div, agm_div)
+ARITH(floordiv, agm_floordiv)
+ARITH(mod, agm_mod)
+ARITH(pow, agm_pow)
+
+AgmRaw agm_rt_neg(AgmRaw a, int line) {
+    AgmValue va = from_raw(a), out;
+    if (!agm_neg(va, &out)) agm_rt_fail_at(line, "arithmetic error");
+    return to_raw(out);
+}
+
+AgmRaw agm_rt_eq(AgmRaw a, AgmRaw b) {
+    return to_raw(agm_bool(agm_equals(from_raw(a), from_raw(b))));
+}
+
+AgmRaw agm_rt_cmp(AgmRaw a, AgmRaw b) {
+    int c = 0;
+    agm_compare(from_raw(a), from_raw(b), &c);
+    return to_raw(agm_int(c));
+}
+
+int64_t agm_rt_truthy(AgmRaw a) {
+    return agm_truthy(from_raw(a)) ? 1 : 0;
+}
+
+/* ------------------------------------------------------------- builtins */
+
+void agm_rt_print(AgmRaw *args, int n) {
+    AgmValue *va = (AgmValue *)args;
+    for (int i = 0; i < n; i++) {
+        if (i) fputc(' ', stdout);
+        char *s = agm_format(va[i]);
+        fputs(s, stdout);
+        free(s);
+    }
+    fputc('\n', stdout);
+}
+
+AgmRaw agm_rt_len(AgmRaw a) {
+    AgmValue v = from_raw(a);
+    int64_t len = 0;
+    switch (v.t) {
+        case AGM_STR: case AGM_BYTES: len = (int64_t)v.u.str->len; break;
+        case AGM_LIST: len = (int64_t)v.u.list->len; break;
+        case AGM_TUPLE: len = (int64_t)v.u.tuple->len; break;
+        case AGM_DICT: len = agm_dict_len(v); break;
+        default: len = 0; break;
+    }
+    return to_raw(agm_int(len));
+}
+
+AgmRaw agm_rt_int(AgmRaw a) {
+    AgmValue args[1];
+    args[0] = from_raw(a);
+    return to_raw(agm_builtin_int(ctx(), args, 1));
+}
+
+AgmRaw agm_rt_float(AgmRaw a) {
+    AgmValue args[1];
+    args[0] = from_raw(a);
+    return to_raw(agm_builtin_float(ctx(), args, 1));
+}
+
+AgmRaw agm_rt_str(AgmRaw a) {
+    AgmValue args[1];
+    args[0] = from_raw(a);
+    return to_raw(agm_builtin_str(ctx(), args, 1));
+}
+
+AgmRaw agm_rt_bool(AgmRaw a) {
+    AgmValue args[1];
+    args[0] = from_raw(a);
+    return to_raw(agm_builtin_bool(ctx(), args, 1));
+}
+
+AgmRaw agm_rt_abs(AgmRaw a) {
+    AgmValue args[1];
+    args[0] = from_raw(a);
+    return to_raw(agm_builtin_abs(ctx(), args, 1));
+}
+
+AgmRaw agm_rt_min(AgmRaw *args, int n) {
+    return to_raw(agm_builtin_min(ctx(), (AgmValue *)args, n));
+}
+
+AgmRaw agm_rt_max(AgmRaw *args, int n) {
+    return to_raw(agm_builtin_max(ctx(), (AgmValue *)args, n));
+}
+
+AgmRaw agm_rt_sum(AgmRaw *args, int n) {
+    return to_raw(agm_builtin_sum(ctx(), (AgmValue *)args, n));
+}
+
+AgmRaw agm_rt_sorted(AgmRaw a) {
+    AgmValue args[1];
+    args[0] = from_raw(a);
+    return to_raw(agm_builtin_sorted(ctx(), args, 1));
+}
+
+AgmRaw agm_rt_type(AgmRaw a) {
+    AgmValue args[1];
+    args[0] = from_raw(a);
+    return to_raw(agm_builtin_type(ctx(), args, 1));
+}
+
+AgmRaw agm_rt_repr(AgmRaw a) {
+    AgmValue args[1];
+    args[0] = from_raw(a);
+    return to_raw(agm_builtin_repr(ctx(), args, 1));
+}
+
+AgmRaw agm_rt_isinstance(AgmRaw a, AgmRaw b) {
+    AgmValue args[2];
+    args[0] = from_raw(a);
+    args[1] = from_raw(b);
+    return to_raw(agm_builtin_isinstance(ctx(), args, 2));
+}
+
+/* ------------------------------------------------------------ containers */
+
+AgmRaw agm_rt_list_new(void) { return to_raw(agm_list()); }
+
+AgmRaw agm_rt_list_append(AgmRaw list, AgmRaw item) {
+    AgmValue l = from_raw(list);
+    agm_list_append(l, from_raw(item));
+    return list;
+}
+
+AgmRaw agm_rt_index(AgmRaw obj, AgmRaw idx) {
+    AgmValue out;
+    if (!agmt_index(ctx(), from_raw(obj), from_raw(idx), &out))
+        agm_rt_fail_msg("the index does not exist");
+    return to_raw(out);
+}
+
+AgmRaw agm_rt_setindex(AgmRaw obj, AgmRaw idx, AgmRaw val) {
+    if (!agmt_set_index(ctx(), from_raw(obj), from_raw(idx), from_raw(val)))
+        agm_rt_fail_msg("the index cannot be set");
+    return obj;
+}
+
+AgmRaw agm_rt_dict_new(void) { return to_raw(agm_dict()); }
+
+AgmRaw agm_rt_dict_set(AgmRaw dict, AgmRaw key, AgmRaw val) {
+    agm_dict_set(from_raw(dict), from_raw(key), from_raw(val));
+    return dict;
+}
+
+AgmRaw agm_rt_getattr(AgmRaw obj, AgmRaw name) {
+    AgmValue v = from_raw(name);
+    AgmValue out;
+    if (v.t != AGM_STR) agm_rt_fail_msg("the attribute name is not a string");
+    if (!agmt_get_attr(ctx(), from_raw(obj), v.u.str->p, &out))
+        agm_rt_fail_msg("the object has no such attribute");
+    return to_raw(out);
+}
+
+/* Calls a value: a function of the program, a builtin or a method.
+ *
+ * This is the entry the native code uses when the callee is a value
+ * rather than a name: the runtime looks at the tag and does the right
+ * thing for every kind of callable. */
+AgmRaw agm_rt_call_value(AgmRaw fn, AgmRaw *args, int n, int line) {
+    AgmValue f = from_raw(fn);
+    AgmValue out;
+    if (f.t == AGM_NFUNC) {
+        AgmRaw r;
+        agm_rt_call_nfunc(fn, args, n, line, &r);
+        return r;
+    }
+    if (f.t == AGM_METHOD) {
+        /* A method carries the object it belongs to: the object is the
+         * first argument of the call, the way the interpreter does it. */
+        AgmMethod *m = f.u.method;
+        AgmValue *buf = agmt_xmalloc(sizeof(AgmValue) * (size_t)(n + 1));
+        buf[0] = *m->recv;
+        for (int i = 0; i < n; i++) buf[i + 1] = from_raw(args[i]);
+        out = m->fn(ctx(), buf, n + 1);
+        free(buf);
+        return to_raw(out);
+    }
+    if (f.t == AGM_NATIVE) {
+        out = f.u.native(ctx(), (AgmValue *)args, n);
+        return to_raw(out);
+    }
+    agm_rt_fail_msg("the value is not a function");
+    return fn;
+}
+
+AgmRaw agm_rt_call(AgmRaw fn, AgmRaw *args, int n, int line) {
+    return agm_rt_call_value(fn, args, n, line);
+}
+
+/* The iterator of a `for` loop. */
+AgmRaw agm_rt_iter(AgmRaw seq) {
+    AgmValue v = from_raw(seq);
+    if (v.t == AGM_ITER) return seq;
+    if (v.t == AGM_DICT) {
+        /* A dictionary is walked by its keys, the way the interpreter
+         * walks it. The keys are taken once, so that the walk is
+         * steady even when the dictionary changes. */
+        v = agm_dict_keys(v);
+    }
+    if (v.t == AGM_LIST || v.t == AGM_TUPLE || v.t == AGM_STR || v.t == AGM_BYTES) {
+        AgmValue it;
+        memset(&it, 0, sizeof(it));
+        it.t = AGM_ITER;
+        it.u.iter = agmt_xmalloc(sizeof(AgmIter));
+        it.u.iter->rc = 1;
+        it.u.iter->kind = 0;
+        it.u.iter->seq = v;
+        it.u.iter->index = 0;
+        return to_raw(it);
+    }
+    agm_rt_fail_msg("the value cannot be iterated");
+    return seq;
+}
+
+int64_t agm_rt_iter_next(AgmRaw it, AgmRaw *out) {
+    AgmValue v = from_raw(it);
+    if (v.t != AGM_ITER || !v.u.iter) return 0;
+    AgmIter *i = v.u.iter;
+    if (i->kind == 1) {
+        if ((i->step > 0 && i->cur >= i->stop) || (i->step < 0 && i->cur <= i->stop)) return 0;
+        out->p = (uint64_t)i->cur;
+        out->t = NT_INT;
+        i->cur += i->step;
+        return 1;
+    }
+    AgmValue seq = i->seq;
+    size_t len = 0;
+    if (seq.t == AGM_LIST) len = seq.u.list->len;
+    else if (seq.t == AGM_TUPLE) len = seq.u.tuple->len;
+    else if (seq.t == AGM_STR || seq.t == AGM_BYTES) len = seq.u.str->len;
+    if (i->index >= len) return 0;
+    AgmValue item;
+    if (seq.t == AGM_LIST) item = seq.u.list->items[i->index];
+    else if (seq.t == AGM_TUPLE) item = seq.u.tuple->items[i->index];
+    else {
+        char c = seq.u.str->p[i->index];
+        item = agm_strn(&c, 1);
+    }
+    i->index++;
+    *out = to_raw(item);
+    return 1;
+}
+
+AgmRaw agm_rt_range(int64_t start, int64_t stop, int64_t step) {
+    if (step == 0) step = 1;
+    AgmValue it;
+    memset(&it, 0, sizeof(it));
+    it.t = AGM_ITER;
+    it.u.iter = agmt_xmalloc(sizeof(AgmIter));
+    it.u.iter->rc = 1;
+    it.u.iter->kind = 1;
+    it.u.iter->cur = start;
+    it.u.iter->stop = stop;
+    it.u.iter->step = step;
+    return to_raw(it);
+}
+
+/* --------------------------------------------------------------- calls */
+
+AgmRaw agm_rt_make_nfunc(void *code, void *env, int nargs) {
+    AgmNFunc *f = agmt_xmalloc(sizeof(AgmNFunc));
+    f->code = code;
+    f->env = env;
+    f->nargs = nargs;
+    AgmValue v;
+    memset(&v, 0, sizeof(v));
+    v.t = AGM_NFUNC;
+    v.u.i = (int64_t)(intptr_t)f;
+    return to_raw(v);
+}
+
+/* Calls the machine code of a function of the program.
+ *
+ * The convention is the one the compiler writes: the arguments are an
+ * array of values, and the result comes back in two registers. */
+void agm_rt_call_nfunc(AgmRaw fn, AgmRaw *args, int n, int line, AgmRaw *out) {
+    AgmValue v = from_raw(fn);
+    if (v.t != AGM_NFUNC) agm_rt_fail_msg("the value is not a function");
+    AgmNFunc *f = (AgmNFunc *)(intptr_t)v.u.i;
+    AgmMachineFn code = (AgmMachineFn)(intptr_t)f->code;
+    AgmNativeResult r = code(args, f->env, n, line);
+    out->p = r.p;
+    out->t = r.t;
+}
+
+/* ------------------------------------------------------------- the pillars */
+
+/* Pillar II: the gradient of a function of the program. The function is
+ * called with dual numbers, and the derivative it accumulated is read
+ * back. */
+AgmRaw agm_rt_grad(AgmRaw *argvec, int n) {
+    if (n < 2) agm_rt_fail_msg("agm.grad needs a function and at least one point");
+    AgmRaw fn = argvec[0];
+    AgmRaw *args = argvec + 1;
+    n = n - 1;
+    AgmValue out = agm_list();
+    for (int i = 0; i < n; i++) {
+        AgmRaw dargs[16];
+        for (int j = 0; j < n && j < 16; j++) {
+            AgmValue base = from_raw(args[j]);
+            double val = agm_as_double(base);
+            AgmValue d = agm_dual(val, (j == i) ? 1.0 : 0.0);
+            dargs[j] = to_raw(d);
+        }
+        AgmRaw g;
+        agm_rt_call_nfunc(fn, dargs, n, 0, &g);
+        AgmValue gv = from_raw(g);
+        double grad = 0.0;
+        if (gv.t == AGM_DUAL) grad = gv.u.dual->g;
+        agm_list_append(out, agm_float(grad));
+    }
+    return to_raw(out);
+}
+
+AgmRaw agm_rt_pack(AgmRaw *args, int n) {
+    (void)n;
+    AgmValue v = from_raw(args[0]);
+    if (v.t != AGM_LIST) agm_rt_fail_msg("agm.pack needs a list of integers");
+    AgmList *l = v.u.list;
+    int64_t *vals = agmt_xmalloc(sizeof(int64_t) * (l->len ? l->len : 1));
+    for (size_t i = 0; i < l->len; i++) vals[i] = agm_as_int(l->items[i]);
+    size_t out_len = 0;
+    AgmValue packed = agm_wave_pack_i64(vals, l->len, &out_len);
+    free(vals);
+    return to_raw(packed);
+}
+
+AgmRaw agm_rt_unpack(AgmRaw *args, int n) {
+    (void)n;
+    AgmValue b = from_raw(args[0]);
+    AgmValue c = from_raw(args[1]);
+    if (b.t != AGM_BYTES && b.t != AGM_STR)
+        agm_rt_fail_msg("agm.unpack needs bytes and a count");
+    AgmValue out = agm_wave_unpack_i64(b.u.str->p, b.u.str->len,
+                                        (size_t)agm_as_int(c));
+    if (out.t == AGM_NIL) agm_rt_fail_msg("agm.unpack: malformed stream");
+    return to_raw(out);
+}
+
+AgmRaw agm_rt_stats(AgmRaw *args, int n) {
+    (void)args; (void)n;
+    AgmValue a[1];
+    a[0] = agm_nil();
+    return to_raw(agm_agm_stats(ctx(), a, 1));
+}

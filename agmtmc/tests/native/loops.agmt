@@ -1,0 +1,54 @@
+# The loops of the language, and the way the counters behave.
+total = 0
+i = 0
+while i < 10:
+    total = total + i
+    i = i + 1
+print(total)
+
+# A loop whose counter is a whole number and whose bound is a parameter.
+def count_to(limit):
+    n = 0
+    while n < limit:
+        n = n + 1
+    return n
+print(count_to(7))
+
+# The loop that stops early.
+def first_big(limit):
+    n = 0
+    while n < limit:
+        if n > 4:
+            break
+        n = n + 1
+    return n
+print(first_big(100))
+
+# The loop that skips.
+def evens(limit):
+    out = []
+    n = 0
+    while n < limit:
+        if n % 2 == 0:
+            out.append(n)
+        n = n + 1
+    return out
+print(evens(9))
+
+# The loop over a list, with a sum.
+values = [3, 1, 4, 1, 5]
+s = 0
+for v in values:
+    s = s + v
+print(s)
+
+# A loop inside a loop.
+pairs = 0
+a = 0
+while a < 4:
+    b = 0
+    while b < 3:
+        pairs = pairs + 1
+        b = b + 1
+    a = a + 1
+print(pairs)

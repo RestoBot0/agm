@@ -1,0 +1,2873 @@
+/* The native backend: the abstract syntax tree becomes machine code.
+ *
+ * The shape of the generated code.
+ *
+ * A function of the program is a piece of machine code with its own
+ * frame. It receives its arguments in an array of values, and it returns
+ * one value in two registers. A value is sixteen bytes: the payload
+ * comes first, the tag follows.
+ *
+ *   rdi   the arguments, one value each
+ *   rsi   the environment: the captured cells and the default values
+ *   rdx   how many arguments the caller gave
+ *   rax   the payload of the result
+ *   rdx   the tag of the result
+ *
+ * A local whose type the compiler knows holds a plain number: eight
+ * bytes, no tag, no reference count. A local whose type it does not
+ * know holds a whole value. A local that an inner function captures
+ * lives in a cell on the heap, so that every closure that shares it sees
+ * the same value.
+ *
+ * The compiler infers the types of the locals, of the parameters and of
+ * the results before it writes a single instruction. Where the types
+ * are known, the arithmetic is a machine instruction; where they are
+ * not, the runtime library does the work.
+ *
+ * The environment variable AGMT_DUMP_TYPES asks the compiler to write
+ * what it inferred to the standard error: the functions, their locals,
+ * their types, the cells and the captures. It is a help for the work
+ * on the backend, and it changes nothing in the program itself.
+ */
+#include "native.h"
+
+#include "native_abi.h"
+#include "native_elf.h"
+#include "x64.h"
+
+#include <stdarg.h>
+#include <stdlib.h>
+#include <stdio.h>
+#include <string.h>
+
+/* Where the runtime library of AGMtMC lives. The program finds it
+ * through the path the loader searches. */
+#ifndef AGMTMC_RUNTIME_PATH
+#define AGMTMC_RUNTIME_PATH "."
+#endif
+
+/* ------------------------------------------------------------------ types */
+
+typedef enum {
+    TY_ANY,    /* the compiler does not know */
+    TY_INT,
+    TY_FLOAT,
+    TY_NUM,    /* a number, but the compiler does not know which */
+    TY_BOOL,
+    TY_STR,
+    TY_LIST,
+    TY_DICT,
+    TY_TUPLE,
+    TY_NONE,
+    TY_FUNC,
+    TY_ITER,
+} NType;
+
+static bool ty_num(NType t) { return t == TY_INT || t == TY_FLOAT || t == TY_NUM; }
+
+static NType ty_merge(NType a, NType b) {
+    if (a == b) return a;
+    if (a == TY_ANY || b == TY_ANY) return TY_ANY;
+    if (a == TY_NONE) return b;
+    if (b == TY_NONE) return a;
+    if (ty_num(a) && ty_num(b)) return TY_NUM;
+    return TY_ANY;
+}
+
+/* The result of an arithmetic operation. */
+static NType ty_binop(int op, NType a, NType b) {
+    if (op == 7) return TY_ANY;               /* the power keeps its own rules */
+    if (op == 3) return TY_FLOAT;             /* a division always gives a float */
+    if (a == TY_INT && b == TY_INT) return TY_INT;
+    if (a == TY_FLOAT && b == TY_FLOAT) return TY_FLOAT;
+    if ((a == TY_INT || a == TY_FLOAT) && (b == TY_INT || b == TY_FLOAT)) return TY_FLOAT;
+    if (ty_num(a) && ty_num(b)) return TY_NUM;
+    return TY_ANY;
+}
+
+/* -------------------------------------------------------------- the state */
+
+typedef struct NFunc NFunc;
+
+typedef struct {
+    char *name;
+    NType type;
+    int offset;    /* from the frame pointer */
+    int cell;      /* the slot holds the address of a cell */
+    int param;     /* the index of the parameter, or -1 */
+    int def;       /* the function the name holds, or -1 */
+} NLocal;
+
+/* A name the function captures from an enclosing one. */
+typedef struct {
+    int func;      /* the function that binds the name */
+    int local;     /* the local within that function */
+    char *name;
+} NFree;
+
+struct NFunc {
+    char *name;
+    Stmt *stmt;
+    NFunc *parent;
+    int index;
+    int label;
+
+    int nparams;
+    char **pnames;
+    Node **pdefaults;     /* NULL when the parameter has no default */
+    NType *ptypes;
+    int *plocal;          /* the local of every parameter */
+    NType rettype;
+    int generic;          /* the function is used as a value: keep it general */
+
+    NLocal *locals;
+    int nlocals;
+
+    NFree *frees;
+    int nfrees;
+
+    int local_area;       /* the bytes the locals take */
+    int temp_slots;       /* the number of temporary slots */
+    int temp_base;        /* the offset of the temporary area */
+    int frame;            /* the size of the frame */
+    size_t frame_patch;   /* where the size of the frame is written */
+    int max_tmp;          /* the deepest temporary the body used */
+
+    /* The registers the caller leaves the arguments in. They are kept
+     * in the frame, because the body calls the runtime before it reads
+     * them, and the runtime would take them away. */
+    int off_saved;        /* the callee-saved register the body keeps */
+    int off_args;         /* the array of the arguments */
+    int off_env;          /* the environment */
+    int off_count;        /* how many arguments the caller gave */
+    int off_line;         /* the line of the call in the caller */
+
+    int ret_local;        /* the local that holds the returned value,
+                           * for the postcondition of the function */
+    bool has_requires;    /* the function carries a precondition */
+    bool has_ensures;     /* the function carries a postcondition */
+
+    int break_label, continue_label;
+};
+
+/* The type of every expression, remembered so that the compiler does not
+ * have to work it out twice. */
+typedef struct {
+    Node *key;
+    NType val;
+} NTypeSlot;
+
+typedef struct {
+    NTypeSlot *s;
+    int cap, n;
+} NTypeMap;
+
+typedef struct {
+    X64Asm *code;
+
+    NFunc **funcs;
+    int nfuncs, cfuncs;
+    NFunc *cur;
+    NFunc *mainfn;
+
+    char **gnames;        /* the names of the module */
+    int nglobals, cgnames;
+
+    ElfData *data;        /* the named data of the program */
+    int ndata, cdata;
+
+    char **imports;       /* the modules the program imports */
+    int nimports, cimports;
+
+    NTypeMap types;
+
+    int tmp_used;         /* the temporaries of the statement being written */
+    int max_tmp;
+
+    char err[512];
+    int failed;
+    const char *source;   /* the path of the program, for the messages */
+    Stmt *mstmt;         /* the statement of the module level */
+
+    bool in_contract;      /* the expression being written is a contract */
+    bool contract_has_ret; /* the contract may name the returned value */
+} NComp;
+
+/* ------------------------------------------------------------- the helpers */
+
+static void fail(NComp *nc, int line, const char *fmt, ...) {
+    if (nc->failed) return;
+    nc->failed = 1;
+    va_list ap;
+    va_start(ap, fmt);
+    char msg[400];
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    if (line > 0) snprintf(nc->err, sizeof(nc->err), "line %d: %s", line, msg);
+    else snprintf(nc->err, sizeof(nc->err), "%s", msg);
+}
+
+static void *xcalloc(size_t n, size_t s) {
+    void *p = calloc(n ? n : 1, s ? s : 1);
+    if (!p) abort();
+    return p;
+}
+
+/* The type map. */
+static void tm_init(NTypeMap *m) {
+    m->cap = 1024;
+    m->n = 0;
+    m->s = xcalloc((size_t)m->cap, sizeof(NTypeSlot));
+}
+
+static size_t tm_hash(Node *k) {
+    uint64_t h = (uint64_t)(uintptr_t)k;
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (size_t)h;
+}
+
+static void tm_grow(NTypeMap *m) {
+    int cap = m->cap * 2;
+    NTypeSlot *s = xcalloc((size_t)cap, sizeof(NTypeSlot));
+    for (int i = 0; i < m->cap; i++) {
+        if (!m->s[i].key) continue;
+        size_t j = tm_hash(m->s[i].key) & (size_t)(cap - 1);
+        while (s[j].key) j = (j + 1) & (size_t)(cap - 1);
+        s[j] = m->s[i];
+    }
+    free(m->s);
+    m->s = s;
+    m->cap = cap;
+}
+
+static void tm_set(NTypeMap *m, Node *k, NType v) {
+    if ((m->n + 1) * 4 > m->cap * 3) tm_grow(m);
+    size_t i = tm_hash(k) & (size_t)(m->cap - 1);
+    while (m->s[i].key) {
+        if (m->s[i].key == k) { m->s[i].val = v; return; }
+        i = (i + 1) & (size_t)(m->cap - 1);
+    }
+    m->s[i].key = k;
+    m->s[i].val = v;
+    m->n++;
+}
+
+static bool tm_get(NTypeMap *m, Node *k, NType *out) {
+    size_t i = tm_hash(k) & (size_t)(m->cap - 1);
+    while (m->s[i].key) {
+        if (m->s[i].key == k) { *out = m->s[i].val; return true; }
+        i = (i + 1) & (size_t)(m->cap - 1);
+    }
+    return false;
+}
+
+/* ---------------------------------------------------------- the functions */
+
+static NFunc *func_new(NComp *nc, const char *name) {
+    NFunc *fn = xcalloc(1, sizeof(NFunc));
+    fn->name = agmt_xstrdup(name);
+    fn->index = nc->nfuncs;
+    fn->label = x64_label(nc->code);
+    fn->break_label = -1;
+    fn->continue_label = -1;
+    fn->ret_local = -1;
+    if (nc->nfuncs == nc->cfuncs) {
+        nc->cfuncs = nc->cfuncs ? nc->cfuncs * 2 : 32;
+        nc->funcs = realloc(nc->funcs, sizeof(NFunc *) * (size_t)nc->cfuncs);
+        if (!nc->funcs) abort();
+    }
+    nc->funcs[nc->nfuncs++] = fn;
+    return fn;
+}
+
+static int local_find(NFunc *fn, const char *name) {
+    for (int i = 0; i < fn->nlocals; i++)
+        if (strcmp(fn->locals[i].name, name) == 0) return i;
+    return -1;
+}
+
+static int local_add(NFunc *fn, const char *name) {
+    int i = local_find(fn, name);
+    if (i >= 0) return i;
+    fn->locals = realloc(fn->locals, sizeof(NLocal) * (size_t)(fn->nlocals + 1));
+    if (!fn->locals) abort();
+    NLocal *l = &fn->locals[fn->nlocals];
+    memset(l, 0, sizeof(*l));
+    l->name = agmt_xstrdup(name);
+    l->type = TY_NONE;
+    l->param = -1;
+    l->def = -1;
+    return fn->nlocals++;
+}
+
+static int global_find(NComp *nc, const char *name) {
+    for (int i = 0; i < nc->nglobals; i++)
+        if (strcmp(nc->gnames[i], name) == 0) return i;
+    return -1;
+}
+
+static int global_add(NComp *nc, const char *name) {
+    int i = global_find(nc, name);
+    if (i >= 0) return i;
+    if (nc->nglobals == nc->cgnames) {
+        nc->cgnames = nc->cgnames ? nc->cgnames * 2 : 32;
+        nc->gnames = realloc(nc->gnames, sizeof(char *) * (size_t)nc->cgnames);
+        if (!nc->gnames) abort();
+    }
+    nc->gnames[nc->nglobals] = agmt_xstrdup(name);
+    return nc->nglobals++;
+}
+
+static int import_find(NComp *nc, const char *name) {
+    for (int i = 0; i < nc->nimports; i++)
+        if (strcmp(nc->imports[i], name) == 0) return i;
+    return -1;
+}
+
+static void import_add(NComp *nc, const char *name) {
+    if (import_find(nc, name) >= 0) return;
+    if (nc->nimports == nc->cimports) {
+        nc->cimports = nc->cimports ? nc->cimports * 2 : 8;
+        nc->imports = realloc(nc->imports, sizeof(char *) * (size_t)nc->cimports);
+        if (!nc->imports) abort();
+    }
+    nc->imports[nc->nimports++] = agmt_xstrdup(name);
+}
+
+/* The named data of the program. */
+static int data_add(NComp *nc, const char *name, const uint8_t *bytes, size_t len,
+                    size_t align, int writable) {
+    if (nc->ndata == nc->cdata) {
+        nc->cdata = nc->cdata ? nc->cdata * 2 : 32;
+        nc->data = realloc(nc->data, sizeof(ElfData) * (size_t)nc->cdata);
+        if (!nc->data) abort();
+    }
+    ElfData *d = &nc->data[nc->ndata];
+    memset(d, 0, sizeof(*d));
+    d->name = agmt_xstrdup(name);
+    /* The bytes are copied: the caller may hand over a buffer that lives
+     * no longer than the call. */
+    d->bytes = (const uint8_t *)agmt_xmalloc(len ? len : 1);
+    if (len) memcpy((void *)d->bytes, bytes, len);
+    d->len = len;
+    d->align = align;
+    d->writable = writable;
+    x64_define_data(nc->code, name, nc->ndata);
+    return nc->ndata++;
+}
+
+/* ---------------------------------------------------------------- scopes */
+
+/* Finds the local `name` in the chain of functions. It returns the
+ * function that binds it and the index of the local, or -1. */
+static int resolve_local(NFunc *fn, const char *name, int *out_local) {
+    for (NFunc *f = fn; f; f = f->parent) {
+        int i = local_find(f, name);
+        if (i >= 0) { *out_local = i; return f->index; }
+    }
+    return -1;
+}
+
+/* The index of the environment slot that holds the capture of the
+ * ancestor `func` local `local`. */
+static int free_index(NFunc *fn, int func, int local) {
+    for (int i = 0; i < fn->nfrees; i++)
+        if (fn->frees[i].func == func && fn->frees[i].local == local) return i;
+    return -1;
+}
+
+static void free_add(NFunc *fn, int func, int local, const char *name) {
+    if (free_index(fn, func, local) >= 0) return;
+    fn->frees = realloc(fn->frees, sizeof(NFree) * (size_t)(fn->nfrees + 1));
+    if (!fn->frees) abort();
+    fn->frees[fn->nfrees].func = func;
+    fn->frees[fn->nfrees].local = local;
+    fn->frees[fn->nfrees].name = agmt_xstrdup(name);
+    fn->nfrees++;
+}
+
+/* ------------------------------------------------------------ the scanner */
+
+/* Collects the names an expression reads. */
+static void scan_names(Node *n, char ***names, int *n_names) {
+    if (!n) return;
+    if (n->kind == N_NAME && n->name) {
+        bool seen = false;
+        for (int i = 0; i < *n_names; i++)
+            if (strcmp((*names)[i], n->name) == 0) { seen = true; break; }
+        if (!seen) {
+            *names = realloc(*names, sizeof(char *) * (size_t)(*n_names + 1));
+            if (!*names) abort();
+            (*names)[(*n_names)++] = agmt_xstrdup(n->name);
+        }
+    }
+    for (int i = 0; i < n->nkids; i++) scan_names(n->kids[i], names, n_names);
+    scan_names(n->a, names, n_names);
+    scan_names(n->b, names, n_names);
+    scan_names(n->c, names, n_names);
+}
+
+static void scan_stmt_names(Stmt *s, char ***names, int *n_names) {
+    if (!s) return;
+    scan_names(s->expr, names, n_names);
+    scan_names(s->expr2, names, n_names);
+    scan_names(s->target, names, n_names);
+    scan_names(s->requires, names, n_names);
+    scan_names(s->ensures, names, n_names);
+    for (int i = 0; i < s->nbody; i++) scan_stmt_names(s->body[i], names, n_names);
+    for (int i = 0; i < s->norelse; i++) scan_stmt_names(s->orelse[i], names, n_names);
+}
+
+/* Collects the names a block binds. */
+static void collect_bound(Stmt **body, int nbody, char ***names, int *n_names) {
+    for (int i = 0; i < nbody; i++) {
+        Stmt *s = body[i];
+        const char *bound = NULL;
+        switch (s->kind) {
+            case S_ASSIGN: case S_AUGASSIGN:
+                if (s->target && s->target->kind == N_NAME) bound = s->target->name;
+                break;
+            case S_FOR:
+                if (s->target && s->target->kind == N_NAME) bound = s->target->name;
+                break;
+            case S_DEF: bound = s->name; break;
+            default: break;
+        }
+        if (bound) {
+            bool seen = false;
+            for (int j = 0; j < *n_names; j++)
+                if (strcmp((*names)[j], bound) == 0) { seen = true; break; }
+            if (!seen) {
+                *names = realloc(*names, sizeof(char *) * (size_t)(*n_names + 1));
+                if (!*names) abort();
+                (*names)[(*n_names)++] = agmt_xstrdup(bound);
+            }
+        }
+        if (s->kind == S_DEF) continue;   /* the nested function has its own */
+        collect_bound(s->body, s->nbody, names, n_names);
+        collect_bound(s->orelse, s->norelse, names, n_names);
+    }
+}
+
+/* ---------------------------------------------------------- the inference */
+
+static NType infer_expr(NComp *nc, NFunc *fn, Node *n);
+
+static NType infer_name(NComp *nc, NFunc *fn, const char *name) {
+    int li = -1;
+    int fi = resolve_local(fn, name, &li);
+    if (fi >= 0) {
+        NFunc *owner = nc->funcs[fi];
+        return owner->generic ? TY_ANY : owner->locals[li].type;
+    }
+    return TY_ANY;
+}
+
+/* The function a call names.
+ *
+ * A name the function binds hides the function of the module: the call
+ * then goes through the value the name holds. The only exception is a
+ * name the function binds to a definition of its own: that one names
+ * the nested function. */
+static NFunc *call_target(NComp *nc, NFunc *fn, const char *name) {
+    int li = -1;
+    int fi = resolve_local(fn, name, &li);
+    if (fi >= 0) {
+        NFunc *owner = nc->funcs[fi];
+        NLocal *l = &owner->locals[li];
+        if (owner == fn && l->def >= 0) return nc->funcs[l->def];
+        return NULL;
+    }
+    for (int i = 0; i < nc->nfuncs; i++) {
+        NFunc *f = nc->funcs[i];
+        if (!f->parent && f->stmt && strcmp(f->name, name) == 0) return f;
+    }
+    return NULL;
+}
+
+static NType infer_expr(NComp *nc, NFunc *fn, Node *n) {
+    if (!n) return TY_NONE;
+    NType cached;
+    if (tm_get(&nc->types, n, &cached)) return cached;
+    NType t = TY_ANY;
+    switch (n->kind) {
+        case N_INT: t = TY_INT; break;
+        case N_FLOAT: t = TY_FLOAT; break;
+        case N_STR: t = TY_STR; break;
+        case N_BOOL: t = TY_BOOL; break;
+        case N_NONE: t = TY_NONE; break;
+        case N_LIST: t = TY_LIST; break;
+        case N_DICT: t = TY_DICT; break;
+        case N_TUPLE: t = TY_TUPLE; break;
+        case N_NAME: t = infer_name(nc, fn, n->name); break;
+        case N_BINOP:
+            t = ty_binop(n->op, infer_expr(nc, fn, n->a), infer_expr(nc, fn, n->b));
+            break;
+        case N_UNOP:
+            if (n->op == 1) t = TY_BOOL;
+            else {
+                NType a = infer_expr(nc, fn, n->a);
+                t = (a == TY_INT || a == TY_FLOAT || a == TY_NUM) ? a : TY_ANY;
+            }
+            break;
+        case N_COMPARE: t = TY_BOOL; break;
+        case N_AND: case N_OR:
+            t = ty_merge(infer_expr(nc, fn, n->a), infer_expr(nc, fn, n->b));
+            break;
+        case N_COND:
+            t = ty_merge(infer_expr(nc, fn, n->a), infer_expr(nc, fn, n->b));
+            break;
+        case N_CALL: {
+            Node *callee = n->a;
+            if (callee && callee->kind == N_NAME) {
+                NFunc *target = call_target(nc, fn, callee->name);
+                if (target) {
+                    t = target->generic ? TY_ANY : target->rettype;
+                    break;
+                }
+                const char *nm = callee->name;
+                if (strcmp(nm, "len") == 0 || strcmp(nm, "int") == 0) t = TY_INT;
+                else if (strcmp(nm, "float") == 0) t = TY_FLOAT;
+                else if (strcmp(nm, "str") == 0 || strcmp(nm, "type") == 0 ||
+                         strcmp(nm, "repr") == 0) t = TY_STR;
+                else if (strcmp(nm, "bool") == 0) t = TY_BOOL;
+                else if (strcmp(nm, "range") == 0) t = TY_ITER;
+            }
+            break;
+        }
+        default: t = TY_ANY; break;
+    }
+    if (fn->generic) t = TY_ANY;
+    tm_set(&nc->types, n, t);
+    return t;
+}
+
+/* Does the statement always leave the function? */
+static bool always_returns(Stmt **body, int nbody) {
+    if (nbody <= 0) return false;
+    Stmt *last = body[nbody - 1];
+    switch (last->kind) {
+        case S_RETURN: return true;
+        case S_IF:
+            if (last->norelse <= 0) return false;
+            return always_returns(last->body, last->nbody) &&
+                   always_returns(last->orelse, last->norelse);
+        default: return false;
+    }
+}
+
+/* Gives every local of a function its type, and the function its result
+ * type. */
+static void infer_block(NComp *nc, NFunc *fn, Stmt **body, int nbody);
+
+static void infer_stmt(NComp *nc, NFunc *fn, Stmt *s) {
+    if (!s) return;
+    switch (s->kind) {
+        case S_ASSIGN:
+            if (s->target && s->target->kind == N_NAME) {
+                int li = local_find(fn, s->target->name);
+                if (li >= 0) {
+                    NType t = infer_expr(nc, fn, s->expr);
+                    fn->locals[li].type = ty_merge(fn->locals[li].type, t);
+                }
+            }
+            break;
+        case S_AUGASSIGN:
+            if (s->target && s->target->kind == N_NAME) {
+                int li = local_find(fn, s->target->name);
+                if (li >= 0) {
+                    NType t = infer_expr(nc, fn, s->expr2);
+                    fn->locals[li].type = ty_merge(fn->locals[li].type, t);
+                }
+            }
+            break;
+        case S_FOR:
+            if (s->target && s->target->kind == N_NAME) {
+                int li = local_find(fn, s->target->name);
+                if (li >= 0)
+                    fn->locals[li].type = ty_merge(fn->locals[li].type, TY_ANY);
+            }
+            break;
+        case S_RETURN:
+            if (s->expr) {
+                NType t = infer_expr(nc, fn, s->expr);
+                fn->rettype = ty_merge(fn->rettype, t);
+            }
+            break;
+        case S_DEF: {
+            int li = local_find(fn, s->name);
+            if (li >= 0) fn->locals[li].type = ty_merge(fn->locals[li].type, TY_FUNC);
+            break;
+        }
+        default: break;
+    }
+    infer_block(nc, fn, s->body, s->nbody);
+    infer_block(nc, fn, s->orelse, s->norelse);
+}
+
+static void infer_block(NComp *nc, NFunc *fn, Stmt **body, int nbody) {
+    for (int i = 0; i < nbody; i++) infer_stmt(nc, fn, body[i]);
+}
+
+static void infer_function(NComp *nc, NFunc *fn) {
+    if (fn->generic) {
+        for (int i = 0; i < fn->nlocals; i++) fn->locals[i].type = TY_ANY;
+        fn->rettype = TY_ANY;
+        return;
+    }
+    /* A local that has no type yet keeps the mark of "unknown": the
+     * mark is what lets the first assignment give it a type. */
+    for (int i = 0; i < fn->nparams; i++) {
+        int li = fn->plocal[i];
+        if (li >= 0) fn->locals[li].type = fn->ptypes[i];
+    }
+    fn->rettype = TY_NONE;
+    infer_block(nc, fn, fn->stmt->body, fn->stmt->nbody);
+    if (!always_returns(fn->stmt->body, fn->stmt->nbody))
+        fn->rettype = ty_merge(fn->rettype, TY_ANY);
+    for (int i = 0; i < fn->nlocals; i++)
+        if (fn->locals[i].type == TY_NONE) fn->locals[i].type = TY_ANY;
+}
+
+/* The type a parameter takes, when two call sites disagree. */
+static NType ty_unify(NType a, NType b) {
+    if (a == TY_NONE) return b;
+    if (b == TY_NONE) return a;
+    if (a == b) return a;
+    return TY_ANY;
+}
+
+/* Walks the call sites and gives the parameters their types. */
+static void unify_calls(NComp *nc, NFunc *fn, Stmt **body, int nbody, bool *changed);
+
+static void unify_call(NComp *nc, NFunc *fn, Node *call, bool *changed) {
+    if (!call || call->kind != N_CALL) return;
+    Node *callee = call->a;
+    if (!callee || callee->kind != N_NAME) return;
+    NFunc *target = call_target(nc, fn, callee->name);
+    if (!target) return;
+    for (int i = 0; i < call->nkids && i < target->nparams; i++) {
+        NType t = infer_expr(nc, fn, call->kids[i]);
+        NType u = ty_unify(target->ptypes[i], t);
+        if (u != target->ptypes[i]) { target->ptypes[i] = u; *changed = true; }
+    }
+}
+
+static void unify_calls(NComp *nc, NFunc *fn, Stmt **body, int nbody, bool *changed) {
+    for (int i = 0; i < nbody; i++) {
+        Stmt *s = body[i];
+        unify_call(nc, fn, s->expr, changed);
+        unify_call(nc, fn, s->expr2, changed);
+        unify_call(nc, fn, s->target, changed);
+        unify_calls(nc, fn, s->body, s->nbody, changed);
+        unify_calls(nc, fn, s->orelse, s->norelse, changed);
+    }
+}
+
+/* ------------------------------------------------------------ the emitting */
+
+typedef enum {
+    LOC_RAW,     /* a whole value: sixteen bytes */
+    LOC_INT,     /* a plain number in a register */
+    LOC_FLOAT,   /* a double in a vector register */
+    LOC_BOOL     /* a boolean: a zero or a one in a register */
+} LocKind;
+
+typedef struct {
+    LocKind kind;
+    int reg;    /* the register that holds the value */
+    int slot;   /* the temporary slot, for a raw value */
+} Loc;
+
+static int temp_off(NComp *nc, int slot) {
+    return nc->cur->temp_base + slot * 16;
+}
+
+static int alloc_temp(NComp *nc) {
+    int s = nc->tmp_used++;
+    if (s > nc->cur->max_tmp) nc->cur->max_tmp = s;
+    return s;
+}
+
+static void emit_expr(NComp *nc, Node *n, Loc *out);
+static void emit_stmt(NComp *nc, Stmt *s);
+static void emit_block(NComp *nc, Stmt **body, int nbody);
+
+/* The contracts of a function. */
+static bool contract_form_ok(int kind);
+static bool contract_name_ok(NComp *nc, NFunc *fn, const char *name);
+static void emit_contract(NComp *nc, Node *expr, NFunc *fn, bool post, int line);
+
+/* A number becomes a raw value in a slot. */
+static int num_to_raw(NComp *nc, Loc *l);
+
+/* Evaluates an expression and leaves the value in a slot.
+ *
+ * The value must be put in its slot right away: the registers the
+ * compiler uses for the plain numbers are few, and the evaluation of
+ * the next operand would overwrite them. The flag tells whether the
+ * value is a double. */
+static int eval_slot(NComp *nc, Node *n, bool *is_float) {
+    Loc l;
+    memset(&l, 0, sizeof(l));
+    emit_expr(nc, n, &l);
+    *is_float = (l.kind == LOC_FLOAT);
+    return num_to_raw(nc, &l);
+}
+
+/* A number becomes a raw value in a slot. */
+static int num_to_raw(NComp *nc, Loc *l) {
+    if (l->kind == LOC_RAW) return l->slot;
+    int s = alloc_temp(nc);
+    int off = temp_off(nc, s);
+    if (l->kind == LOC_INT) {
+        x64_mov_mem_r64(nc->code, X64_RBP, off, l->reg);
+        x64_mov_m64_imm32(nc->code, X64_RBP, off + 8, NT_INT);
+    } else if (l->kind == LOC_FLOAT) {
+        x64_movsd_mem_xmm(nc->code, X64_RBP, off, l->reg);
+        x64_mov_m64_imm32(nc->code, X64_RBP, off + 8, NT_FLOAT);
+    } else {
+        x64_mov_mem_r64(nc->code, X64_RBP, off, l->reg);
+        x64_mov_m64_imm32(nc->code, X64_RBP, off + 8, NT_BOOL);
+    }
+    l->kind = LOC_RAW;
+    l->slot = s;
+    return s;
+}
+
+/* The raw value in a slot, ready to be handed to the runtime. */
+static void load_raw(NComp *nc, int slot, int reg_p, int reg_t) {
+    int off = temp_off(nc, slot);
+    x64_mov_r64_mem(nc->code, reg_p, X64_RBP, off);
+    x64_mov_r64_mem(nc->code, reg_t, X64_RBP, off + 8);
+}
+
+/* Stores the result of a call into a slot. */
+static void store_result(NComp *nc, int slot) {
+    int off = temp_off(nc, slot);
+    x64_mov_mem_r64(nc->code, X64_RBP, off, X64_RAX);
+    x64_mov_mem_r64(nc->code, X64_RBP, off + 8, X64_RDX);
+}
+
+/* The call of a runtime helper that takes two values and returns one.
+ * The line travels with the call: the helpers that can fail name the
+ * place they failed at. */
+static void call_binary(NComp *nc, const char *helper, int a, int b, int out_slot, int line) {
+    load_raw(nc, a, X64_RDI, X64_RSI);
+    load_raw(nc, b, X64_RDX, X64_RCX);
+    x64_mov_r32_imm32(nc->code, X64_R8, line);
+    x64_call_symbol(nc->code, helper);
+    store_result(nc, out_slot);
+}
+
+/* The call of a runtime helper that takes one value and returns one. */
+static void call_unary(NComp *nc, const char *helper, int a, int out_slot) {
+    load_raw(nc, a, X64_RDI, X64_RSI);
+    x64_call_symbol(nc->code, helper);
+    store_result(nc, out_slot);
+}
+
+/* The call of a runtime helper that takes one value and the line of
+ * the operation, and returns one value. */
+static void call_unary_at(NComp *nc, const char *helper, int a, int out_slot, int line) {
+    load_raw(nc, a, X64_RDI, X64_RSI);
+    x64_mov_r32_imm32(nc->code, X64_RDX, line);
+    x64_call_symbol(nc->code, helper);
+    store_result(nc, out_slot);
+}
+
+/* The program stops with the reason of an arithmetic failure and with
+ * the place it happened, the way the interpreter stops. */
+static void emit_fail_arith(NComp *nc, const char *reason, int line) {
+    char name[64];
+    snprintf(name, sizeof(name), "agmt.msg.%d", nc->ndata);
+    data_add(nc, name, (const uint8_t *)reason, strlen(reason) + 1, 1, 0);
+    x64_lea_r64_rip_symbol(nc->code, X64_RDI, name);
+    x64_mov_r32_imm32(nc->code, X64_RSI, line);
+    x64_call_symbol(nc->code, "agm_rt_fail_arith");
+}
+
+/* A failure that names the place it happened, the way the interpreter
+ * names it: the path of the program, the line and the reason. The path
+ * lives in the runtime, which the generated program hands it to when it
+ * starts, so only the line and the reason travel with the call. */
+static void emit_fail_at(NComp *nc, int line, const char *fmt, ...) {
+    char reason[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(reason, sizeof(reason), fmt, ap);
+    va_end(ap);
+    char name[64];
+    snprintf(name, sizeof(name), "agmt.msg.%d", nc->ndata);
+    data_add(nc, name, (const uint8_t *)reason, strlen(reason) + 1, 1, 0);
+    x64_mov_r32_imm32(nc->code, X64_RDI, line);
+    x64_lea_r64_rip_symbol(nc->code, X64_RSI, name);
+    x64_call_symbol(nc->code, "agm_rt_fail_at");
+}
+
+/* The same failure, but the line is not known when the code is written:
+ * it is read from the frame, where the caller left it. */
+static void emit_fail_at_frame(NComp *nc, int off_line, const char *fmt, ...) {
+    char reason[256];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(reason, sizeof(reason), fmt, ap);
+    va_end(ap);
+    char name[64];
+    snprintf(name, sizeof(name), "agmt.msg.%d", nc->ndata);
+    data_add(nc, name, (const uint8_t *)reason, strlen(reason) + 1, 1, 0);
+    x64_mov_r64_mem(nc->code, X64_RDI, X64_RBP, off_line);
+    x64_lea_r64_rip_symbol(nc->code, X64_RSI, name);
+    x64_call_symbol(nc->code, "agm_rt_fail_at");
+}
+
+/* ------------------------------------------------------------- the names */
+
+/* The address of a global, in rax. */
+static void emit_global_address(NComp *nc, const char *name) {
+    x64_lea_r64_rip_symbol(nc->code, X64_RAX, name);
+}
+
+/* Loads a value out of a cell. The cell holds a whole value.
+ *
+ * The address of the cell is kept aside: the register that holds it
+ * is taken by the payload of the cell. */
+static int emit_cell_load(NComp *nc, int cell_reg) {
+    int s = alloc_temp(nc);
+    int off = temp_off(nc, s);
+    x64_mov_r64_r64(nc->code, X64_R11, cell_reg);
+    x64_mov_r64_mem(nc->code, X64_RAX, X64_R11, 0);
+    x64_mov_mem_r64(nc->code, X64_RBP, off, X64_RAX);
+    x64_mov_r64_mem(nc->code, X64_RAX, X64_R11, 8);
+    x64_mov_mem_r64(nc->code, X64_RBP, off + 8, X64_RAX);
+    return s;
+}
+
+/* The cell of a local. */
+static void emit_cell_pointer(NComp *nc, NFunc *fn, int local) {
+    x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, fn->locals[local].offset);
+}
+
+/* The capture of a name, in rax: the address of the cell.
+ *
+ * The environment is read from the frame, not from the register the
+ * caller left it in: the runtime takes that register away every time it
+ * is called. */
+static void emit_capture(NComp *nc, NFunc *fn, int func, int local) {
+    int idx = free_index(fn, func, local);
+    if (idx < 0) { fail(nc, 0, "the capture is missing"); return; }
+    x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, fn->off_env);
+    x64_mov_r64_mem(nc->code, X64_RAX, X64_RAX, idx * 8);
+}
+
+/* ------------------------------------------------------------ the loads */
+
+/* Loads a name into a location. */
+static bool emit_load_name(NComp *nc, const char *name, Loc *out) {
+    NFunc *fn = nc->cur;
+    int li = -1;
+    int fi = resolve_local(fn, name, &li);
+    if (fi >= 0) {
+        NFunc *owner = nc->funcs[fi];
+        NLocal *l = &owner->locals[li];
+        if (owner == fn) {
+            if (l->cell) {
+                emit_cell_pointer(nc, fn, li);
+                out->kind = LOC_RAW;
+                out->slot = emit_cell_load(nc, X64_RAX);
+                return true;
+            }
+            if (l->type == TY_INT || l->type == TY_BOOL) {
+                x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, l->offset);
+                out->kind = LOC_INT;
+                out->reg = X64_RAX;
+                return true;
+            }
+            if (l->type == TY_FLOAT) {
+                x64_movsd_xmm_mem(nc->code, X64_XMM0, X64_RBP, l->offset);
+                out->kind = LOC_FLOAT;
+                out->reg = X64_XMM0;
+                return true;
+            }
+            int s = alloc_temp(nc);
+            int off = temp_off(nc, s);
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, l->offset);
+            x64_mov_mem_r64(nc->code, X64_RBP, off, X64_RAX);
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, l->offset + 8);
+            x64_mov_mem_r64(nc->code, X64_RBP, off + 8, X64_RAX);
+            out->kind = LOC_RAW;
+            out->slot = s;
+            return true;
+        }
+        /* A capture: the cell lives in the environment. */
+        emit_capture(nc, fn, fi, li);
+        out->kind = LOC_RAW;
+        out->slot = emit_cell_load(nc, X64_RAX);
+        return true;
+    }
+    if (global_find(nc, name) >= 0) {
+        int s = alloc_temp(nc);
+        int off = temp_off(nc, s);
+        emit_global_address(nc, name);
+        x64_mov_r64_mem(nc->code, X64_RCX, X64_RAX, 0);
+        x64_mov_mem_r64(nc->code, X64_RBP, off, X64_RCX);
+        x64_mov_r64_mem(nc->code, X64_RCX, X64_RAX, 8);
+        x64_mov_mem_r64(nc->code, X64_RBP, off + 8, X64_RCX);
+        out->kind = LOC_RAW;
+        out->slot = s;
+        return true;
+    }
+    return false;
+}
+
+/* ---------------------------------------------------------- the truth test */
+
+/* Branches to `label` when the value is false. */
+static void emit_test_false(NComp *nc, Loc *l, NType type, int label) {
+    if (l->kind == LOC_INT || l->kind == LOC_BOOL) {
+        x64_test_r64(nc->code, l->reg, l->reg);
+        x64_jcc(nc->code, X64_E, label);
+        return;
+    }
+    if (l->kind == LOC_FLOAT) {
+        /* A float is false when it is zero. A nan is not zero, so it is
+         * true; the comparison tells the two apart. */
+        x64_u8(nc->code, 0x66);
+        x64_u8(nc->code, 0x0f);
+        x64_u8(nc->code, 0x57);       /* xorpd xmm1, xmm1 */
+        x64_u8(nc->code, 0xc1);
+        x64_u8(nc->code, 0x0f);
+        x64_u8(nc->code, 0x2e);       /* ucomisd xmm1, xmm0 */
+        x64_u8(nc->code, 0xc8);
+        x64_jcc(nc->code, X64_E, label);
+        return;
+    }
+    int s = num_to_raw(nc, l);
+    load_raw(nc, s, X64_RDI, X64_RSI);
+    x64_call_symbol(nc->code, "agm_rt_truthy");
+    x64_test_r64(nc->code, X64_RAX, X64_RAX);
+    x64_jcc(nc->code, X64_E, label);
+    (void)type;
+}
+
+/* -------------------------------------------------------------- the calls */
+
+/* The builtins the compiler knows. */
+typedef struct {
+    const char *name;
+    const char *helper;
+    int nargs;      /* -1 when the count does not matter */
+    NType rettype;
+} NBuiltin;
+
+static const NBuiltin BUILTINS[] = {
+    {"len", "agm_rt_len", 1, TY_INT},
+    {"int", "agm_rt_int", 1, TY_INT},
+    {"float", "agm_rt_float", 1, TY_FLOAT},
+    {"str", "agm_rt_str", 1, TY_STR},
+    {"bool", "agm_rt_bool", 1, TY_BOOL},
+    {"abs", "agm_rt_abs", 1, TY_ANY},
+    {"type", "agm_rt_type", 1, TY_STR},
+    {"repr", "agm_rt_repr", 1, TY_STR},
+    {"sorted", "agm_rt_sorted", 1, TY_LIST},
+    {"isinstance", "agm_rt_isinstance", 2, TY_BOOL},
+    {"min", "agm_rt_min", -1, TY_ANY},
+    {"max", "agm_rt_max", -1, TY_ANY},
+    {"sum", "agm_rt_sum", -1, TY_ANY},
+    {"print", "agm_rt_print", -1, TY_NONE},
+};
+
+static const NBuiltin *find_builtin(const char *name) {
+    for (size_t i = 0; i < sizeof(BUILTINS) / sizeof(BUILTINS[0]); i++)
+        if (strcmp(BUILTINS[i].name, name) == 0) return &BUILTINS[i];
+    return NULL;
+}
+
+/* The functions of the modules the program imports. */
+typedef struct {
+    const char *module;
+    const char *name;
+    const char *helper;
+} NModuleFn;
+
+static const NModuleFn MODULE_FNS[] = {
+    {"agm", "grad", "agm_rt_grad"},
+    {"agm", "pack", "agm_rt_pack"},
+    {"agm", "unpack", "agm_rt_unpack"},
+    {"agm", "stats", "agm_rt_stats"},
+    {"math", "sin", "agm_rt_math_sin"},
+    {"math", "cos", "agm_rt_math_cos"},
+    {"math", "tan", "agm_rt_math_tan"},
+    {"math", "sqrt", "agm_rt_math_sqrt"},
+    {"math", "exp", "agm_rt_math_exp"},
+    {"math", "log", "agm_rt_math_log"},
+    {"math", "pow", "agm_rt_math_pow"},
+    {"math", "floor", "agm_rt_math_floor"},
+    {"math", "ceil", "agm_rt_math_ceil"},
+    {"math", "pi", "agm_rt_math_pi"},
+    {"math", "e", "agm_rt_math_e"},
+    {"time", "now", "agm_rt_time_now"},
+    {"time", "clock", "agm_rt_time_clock"},
+    {"rand", "seed", "agm_rt_rand_seed"},
+    {"rand", "next", "agm_rt_rand_next"},
+    {"rand", "uniform", "agm_rt_rand_uniform"},
+};
+
+static const NModuleFn *find_module_fn(const char *module, const char *name) {
+    for (size_t i = 0; i < sizeof(MODULE_FNS) / sizeof(MODULE_FNS[0]); i++)
+        if (strcmp(MODULE_FNS[i].module, module) == 0 &&
+            strcmp(MODULE_FNS[i].name, name) == 0) return &MODULE_FNS[i];
+    return NULL;
+}
+
+/* The argument area of a call. Every argument takes one slot. */
+static int emit_args(NComp *nc, Node *call, int *nargs) {
+    int n = call->nkids;
+    *nargs = n;
+    /* The slots of the arguments are reserved first, so that they lie
+     * next to each other: the callee reads them as an array. */
+    int base = nc->tmp_used;
+    for (int i = 0; i < n; i++) alloc_temp(nc);
+    for (int i = 0; i < n; i++) {
+        Loc l;
+        memset(&l, 0, sizeof(l));
+        emit_expr(nc, call->kids[i], &l);
+        int s = num_to_raw(nc, &l);
+        if (s != base + i) {
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, s));
+            x64_mov_mem_r64(nc->code, X64_RBP, temp_off(nc, base + i), X64_RAX);
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, s) + 8);
+            x64_mov_mem_r64(nc->code, X64_RBP, temp_off(nc, base + i) + 8, X64_RAX);
+        }
+    }
+    return base;
+}
+
+/* The call of a function of the program. */
+static void emit_call_function(NComp *nc, Node *call, NFunc *target, Loc *out) {
+    int nargs = 0;
+    int base = emit_args(nc, call, &nargs);
+    int ndefaults = 0;
+    for (int i = 0; i < target->nparams; i++)
+        if (target->pdefaults[i]) ndefaults++;
+    if (target->parent == NULL && target->nfrees == 0 && ndefaults == 0) {
+        /* A function of the module that captures nothing: the call is a
+         * plain call, and the closure is not even needed. */
+        x64_lea_r64(nc->code, X64_RDI, X64_RBP, temp_off(nc, base));
+        x64_xor_r64(nc->code, X64_RSI, X64_RSI);
+        x64_mov_r32_imm32(nc->code, X64_RDX, nargs);
+        x64_mov_r32_imm32(nc->code, X64_RCX, call->line);
+        x64_call_label(nc->code, target->label);
+    } else {
+        /* The closure lives in the name: the call goes through it. */
+        Loc fl;
+        memset(&fl, 0, sizeof(fl));
+        if (!emit_load_name(nc, target->name, &fl)) {
+            fail(nc, call->line, "the function '%s' is not known", target->name);
+            return;
+        }
+        int fs = num_to_raw(nc, &fl);
+        x64_mov_r64_mem(nc->code, X64_R11, X64_RBP, temp_off(nc, fs));
+        x64_mov_r64_mem(nc->code, X64_RAX, X64_R11, 0);      /* the code */
+        x64_mov_r64_mem(nc->code, X64_RSI, X64_R11, 8);      /* the environment */
+        x64_lea_r64(nc->code, X64_RDI, X64_RBP, temp_off(nc, base));
+        x64_mov_r32_imm32(nc->code, X64_RDX, nargs);
+        x64_mov_r32_imm32(nc->code, X64_RCX, call->line);
+        x64_call_r64(nc->code, X64_RAX);
+    }
+    int s = alloc_temp(nc);
+    store_result(nc, s);
+    out->kind = LOC_RAW;
+    out->slot = s;
+}
+
+/* The statistics describe the work the bytecode machine did. A native
+ * program runs no bytecode, so there is nothing there to measure: the
+ * program is refused rather than given numbers that mean nothing. */
+static bool refuse_stats(NComp *nc, Node *callee, int line) {
+    if (!callee || callee->kind != N_ATTR) return false;
+    Node *obj = callee->a;
+    if (!obj || obj->kind != N_NAME) return false;
+    if (strcmp(obj->name, "agm") != 0) return false;
+    if (!callee->name || strcmp(callee->name, "stats") != 0) return false;
+    fail(nc, line,
+         "the statistics of the bytecode machine are not in the native backend yet");
+    return true;
+}
+
+/* The call of a builtin. */
+static void emit_call_builtin(NComp *nc, Node *call, const NBuiltin *b, Loc *out) {
+    int nargs = 0;
+    int base = emit_args(nc, call, &nargs);
+    int s = alloc_temp(nc);
+    if (b->nargs < 0) {
+        x64_lea_r64(nc->code, X64_RDI, X64_RBP, temp_off(nc, base));
+        x64_mov_r32_imm32(nc->code, X64_RSI, nargs);
+    } else if (b->nargs == 1) {
+        load_raw(nc, base, X64_RDI, X64_RSI);
+    } else {
+        load_raw(nc, base, X64_RDI, X64_RSI);
+        load_raw(nc, base + 1, X64_RDX, X64_RCX);
+    }
+    x64_call_symbol(nc->code, b->helper);
+    if (b->rettype == TY_NONE) {
+        /* The print returns nothing. */
+        x64_mov_r32_imm32(nc->code, X64_RAX, 0);
+        x64_mov_r32_imm32(nc->code, X64_RDX, NT_NIL);
+    }
+    store_result(nc, s);
+    out->kind = LOC_RAW;
+    out->slot = s;
+}
+
+/* The call of a function of a module. */
+static void emit_call_module(NComp *nc, Node *call, const NModuleFn *m, Loc *out) {
+    int nargs = 0;
+    int base = emit_args(nc, call, &nargs);
+    x64_lea_r64(nc->code, X64_RDI, X64_RBP, temp_off(nc, base));
+    x64_mov_r32_imm32(nc->code, X64_RSI, nargs);
+    x64_call_symbol(nc->code, m->helper);
+    int s = alloc_temp(nc);
+    store_result(nc, s);
+    out->kind = LOC_RAW;
+    out->slot = s;
+}
+
+/* The call of the range builtin. */
+static void emit_call_range(NComp *nc, Node *call, Loc *out) {
+    int nargs = 0;
+    int base = emit_args(nc, call, &nargs);
+    int s = alloc_temp(nc);
+    x64_lea_r64(nc->code, X64_RDI, X64_RBP, temp_off(nc, base));
+    x64_mov_r32_imm32(nc->code, X64_RSI, nargs);
+    x64_call_symbol(nc->code, "agm_rt_range_args");
+    store_result(nc, s);
+    out->kind = LOC_RAW;
+    out->slot = s;
+}
+
+/* ------------------------------------------------------------- arithmetic */
+
+/* The arithmetic of two numbers, when the compiler knows the types. */
+static bool emit_numeric_binop(NComp *nc, Node *n, NType ta, NType tb, Loc *out) {
+    int op = n->op;
+    if (op == 7) return false;                 /* the power is always general */
+    if (ta == TY_INT && tb == TY_INT) {
+        /* Both operands go into their slots first: the registers the
+         * compiler uses for plain numbers are few. */
+        bool fa, fb;
+        int as = eval_slot(nc, n->a, &fa);
+        int bs = eval_slot(nc, n->b, &fb);
+        x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, as));
+        x64_mov_r64_mem(nc->code, X64_RCX, X64_RBP, temp_off(nc, bs));
+        if (op == 3) {
+            /* a division always gives a float */
+            x64_cvtsi2sd(nc->code, X64_XMM0, X64_RAX);
+            x64_cvtsi2sd(nc->code, X64_XMM1, X64_RCX);
+            x64_divsd(nc->code, X64_XMM0, X64_XMM1);
+            out->kind = LOC_FLOAT;
+            out->reg = X64_XMM0;
+            return true;
+        }
+        if (op == 0) {
+            x64_add_r64(nc->code, X64_RAX, X64_RCX);
+        } else if (op == 1) {
+            x64_sub_r64(nc->code, X64_RAX, X64_RCX);
+        } else if (op == 2) {
+            x64_imul_r64(nc->code, X64_RAX, X64_RCX);
+        } else if (op == 4 || op == 5) {
+            /* The floor and the remainder. The divisor may not be zero. */
+            int not_zero = x64_label(nc->code);
+            int done = x64_label(nc->code);
+            x64_test_r64(nc->code, X64_RCX, X64_RCX);
+            x64_jcc(nc->code, X64_NE, not_zero);
+            emit_fail_arith(nc, "division by zero", n->line);
+            x64_bind(nc->code, not_zero);
+            x64_cqo(nc->code);
+            x64_idiv_r64(nc->code, X64_RCX);
+            /* The quotient is in rax and the remainder in rdx. When the
+             * remainder is not zero and the signs differ, the answer
+             * moves one step towards the floor. */
+            x64_test_r64(nc->code, X64_RDX, X64_RDX);
+            x64_jcc(nc->code, X64_E, done);
+            x64_setcc_z(nc->code, X64_L, X64_R8);
+            x64_test_r64(nc->code, X64_RCX, X64_RCX);
+            x64_setcc_z(nc->code, X64_L, X64_R9);
+            x64_xor_r64(nc->code, X64_R8, X64_R9);
+            x64_jcc(nc->code, X64_E, done);
+            if (op == 4) {
+                /* the quotient moves one step towards the floor */
+                x64_mov_r64_imm64(nc->code, X64_R11, 1);
+                x64_sub_r64(nc->code, X64_RAX, X64_R11);
+            } else {
+                /* the remainder takes the sign of the divisor */
+                x64_add_r64(nc->code, X64_RDX, X64_RCX);
+            }
+            x64_bind(nc->code, done);
+            /* the remainder is the answer of the modulo */
+            if (op == 5) x64_mov_r64_r64(nc->code, X64_RAX, X64_RDX);
+            out->kind = LOC_INT;
+            out->reg = X64_RAX;
+            return true;
+        }
+        out->kind = LOC_INT;
+        out->reg = X64_RAX;
+        return true;
+    }
+    if ((ta == TY_FLOAT || ta == TY_INT) && (tb == TY_FLOAT || tb == TY_INT)) {
+        bool fa, fb;
+        int as = eval_slot(nc, n->a, &fa);
+        int bs = eval_slot(nc, n->b, &fb);
+        (void)fa; (void)fb;
+        /* The two operands are read as doubles. A whole number is
+         * turned into one first. The type the compiler knows says how
+         * the value is laid out: the kind of the place the value comes
+         * from does not, because a whole value may be a double even
+         * when it does not sit in a register. */
+        if (ta == TY_FLOAT) x64_movsd_xmm_mem(nc->code, X64_XMM0, X64_RBP, temp_off(nc, as));
+        else {
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, as));
+            x64_cvtsi2sd(nc->code, X64_XMM0, X64_RAX);
+        }
+        if (tb == TY_FLOAT) x64_movsd_xmm_mem(nc->code, X64_XMM1, X64_RBP, temp_off(nc, bs));
+        else {
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, bs));
+            x64_cvtsi2sd(nc->code, X64_XMM1, X64_RAX);
+        }
+        if (op == 0) x64_addsd(nc->code, X64_XMM0, X64_XMM1);
+        else if (op == 1) x64_subsd(nc->code, X64_XMM0, X64_XMM1);
+        else if (op == 2) x64_mulsd(nc->code, X64_XMM0, X64_XMM1);
+        else if (op == 3) x64_divsd(nc->code, X64_XMM0, X64_XMM1);
+        else if (op == 4 || op == 5) {
+            /* The floor and the remainder of two doubles are left to the
+             * runtime, which knows the rules of the language. */
+            return false;
+        }
+        out->kind = LOC_FLOAT;
+        out->reg = X64_XMM0;
+        return true;
+    }
+    return false;
+}
+
+/* The arithmetic of two values, whatever they are. */
+static void emit_general_binop(NComp *nc, Node *n, Loc *out) {
+    static const char *HELPERS[] = {
+        "agm_rt_add", "agm_rt_sub", "agm_rt_mul", "agm_rt_div",
+        "agm_rt_floordiv", "agm_rt_mod", NULL, "agm_rt_pow"
+    };
+    int op = n->op;
+    if (op < 0 || op > 7 || !HELPERS[op]) {
+        fail(nc, n->line, "unknown operator");
+        return;
+    }
+    Loc a, b;
+    /* Each side goes into its slot right away: the registers the
+     * compiler uses for the plain numbers are few, and the reading of
+     * the second side would take the first one away. */
+    emit_expr(nc, n->a, &a);
+    int as = num_to_raw(nc, &a);
+    emit_expr(nc, n->b, &b);
+    int bs = num_to_raw(nc, &b);
+    int s = alloc_temp(nc);
+    call_binary(nc, HELPERS[op], as, bs, s, n->line);
+    out->kind = LOC_RAW;
+    out->slot = s;
+}
+
+/* ------------------------------------------------------------- comparison */
+
+/* The comparison of two numbers. */
+static bool emit_numeric_compare(NComp *nc, Node *n, NType ta, NType tb, Loc *out) {
+    int op = n->op;
+    if (op > 5) return false;
+    /* The types tell whether the comparison can be made by the machine
+     * itself; the operands go into their slots first, because the
+     * registers the compiler uses for plain numbers are few. */
+    bool a_int = (ta == TY_INT), b_int = (tb == TY_INT);
+    bool a_num = (ta == TY_INT || ta == TY_FLOAT || ta == TY_NUM);
+    bool b_num = (tb == TY_INT || tb == TY_FLOAT || tb == TY_NUM);
+    if (!a_num || !b_num) return false;
+    bool fa, fb;
+    int as = eval_slot(nc, n->a, &fa);
+    int bs = eval_slot(nc, n->b, &fb);
+    if (a_int && b_int) {
+        x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, as));
+        x64_mov_r64_mem(nc->code, X64_RCX, X64_RBP, temp_off(nc, bs));
+        x64_cmp_r64(nc->code, X64_RAX, X64_RCX);   /* the flags of a against b */
+        int cc;
+        switch (op) {
+            case 0: cc = X64_L; break;
+            case 1: cc = X64_LE; break;
+            case 2: cc = X64_G; break;
+            case 3: cc = X64_GE; break;
+            case 4: cc = X64_E; break;
+            default: cc = X64_NE; break;
+        }
+        x64_setcc_z(nc->code, cc, X64_RAX);
+        out->kind = LOC_BOOL;
+        out->reg = X64_RAX;
+        return true;
+    }
+    {
+        /* The two operands are read as doubles. The type the compiler
+         * knows says how the value is laid out. */
+        if (ta == TY_FLOAT) x64_movsd_xmm_mem(nc->code, X64_XMM0, X64_RBP, temp_off(nc, as));
+        else {
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, as));
+            x64_cvtsi2sd(nc->code, X64_XMM0, X64_RAX);
+        }
+        if (tb == TY_FLOAT) x64_movsd_xmm_mem(nc->code, X64_XMM1, X64_RBP, temp_off(nc, bs));
+        else {
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, bs));
+            x64_cvtsi2sd(nc->code, X64_XMM1, X64_RAX);
+        }
+        int cc;
+        /* The comparison is made the other way round, so that a nan gives
+         * false for every order. */
+        if (op == 0) { x64_ucomisd(nc->code, X64_XMM1, X64_XMM0); cc = X64_A; }
+        else if (op == 1) { x64_ucomisd(nc->code, X64_XMM1, X64_XMM0); cc = X64_AE; }
+        else if (op == 2) { x64_ucomisd(nc->code, X64_XMM0, X64_XMM1); cc = X64_A; }
+        else if (op == 3) { x64_ucomisd(nc->code, X64_XMM0, X64_XMM1); cc = X64_AE; }
+        else if (op == 4) {
+            /* equal, and not a nan */
+            x64_ucomisd(nc->code, X64_XMM1, X64_XMM0);
+            x64_setcc_z(nc->code, X64_E, X64_RAX);
+            x64_setcc_z(nc->code, X64_NP, X64_RCX);
+            x64_and_r64(nc->code, X64_RAX, X64_RCX);
+            out->kind = LOC_BOOL;
+            out->reg = X64_RAX;
+            return true;
+        } else {
+            x64_ucomisd(nc->code, X64_XMM1, X64_XMM0);
+            x64_setcc_z(nc->code, X64_NE, X64_RAX);
+            x64_setcc_z(nc->code, X64_P, X64_RCX);
+            x64_or_r64(nc->code, X64_RAX, X64_RCX);
+            out->kind = LOC_BOOL;
+            out->reg = X64_RAX;
+            return true;
+        }
+        x64_setcc_z(nc->code, cc, X64_RAX);
+        out->kind = LOC_BOOL;
+        out->reg = X64_RAX;
+        return true;
+    }
+}
+
+/* The comparison of two values, whatever they are. */
+static void emit_general_compare(NComp *nc, Node *n, Loc *out) {
+    int op = n->op;
+    Loc a, b;
+    emit_expr(nc, n->a, &a);
+    int as = num_to_raw(nc, &a);
+    emit_expr(nc, n->b, &b);
+    int bs = num_to_raw(nc, &b);
+    int s = alloc_temp(nc);
+    /* The container comes first in the call of the runtime: the helper
+     * takes the container and the item, while the program writes the
+     * item first. */
+    if (op == 4 || op == 5) {
+        call_binary(nc, "agm_rt_eq", as, bs, s, n->line);
+    } else if (op == 6 || op == 7) {
+        call_binary(nc, "agm_rt_contains", bs, as, s, n->line);
+    } else if (op == 8 || op == 9) {
+        call_binary(nc, "agm_rt_identical", as, bs, s, n->line);
+    } else {
+        call_binary(nc, "agm_rt_cmp", as, bs, s, n->line);
+        /* the result is -1, 0 or 1 */
+        x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, s));
+        int cc;
+        switch (op) {
+            case 0: cc = X64_L; break;
+            case 1: cc = X64_LE; break;
+            case 2: cc = X64_G; break;
+            default: cc = X64_GE; break;
+        }
+        x64_test_r64(nc->code, X64_RAX, X64_RAX);
+        x64_setcc_z(nc->code, cc, X64_RAX);
+        x64_mov_mem_r64(nc->code, X64_RBP, temp_off(nc, s), X64_RAX);
+    }
+    /* The helpers that answer with a number need the answer turned into
+     * a boolean; the ones that answer with a boolean need it left
+     * alone. */
+    if (op == 5 || op == 7 || op == 9) {
+        x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, s));
+        x64_mov_r64_imm64(nc->code, X64_RCX, 1);
+        x64_xor_r64(nc->code, X64_RAX, X64_RCX);
+        x64_mov_mem_r64(nc->code, X64_RBP, temp_off(nc, s), X64_RAX);
+    }
+    x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, s));
+    out->kind = LOC_BOOL;
+    out->reg = X64_RAX;
+}
+
+/* ------------------------------------------------------------ the literals */
+
+/* The string of a literal, kept in a hidden global so that it is made
+ * only once. */
+static int string_global(NComp *nc, const char *text, size_t len) {
+    char name[64];
+    snprintf(name, sizeof(name), "agmt.str.%d", nc->ndata);
+    return data_add(nc, name, (const uint8_t *)text, len, 1, 0);
+}
+
+/* ------------------------------------------------------------- expressions */
+
+static void emit_expr(NComp *nc, Node *n, Loc *out) {
+    if (!n) { out->kind = LOC_RAW; out->slot = alloc_temp(nc); return; }
+    NType t = infer_expr(nc, nc->cur, n);
+    /* A contract may only use the forms the language allows in one. The
+     * interpreter refuses the others when it evaluates the contract,
+     * and so does the native tier. */
+    if (nc->in_contract && !contract_form_ok(n->kind)) {
+        emit_fail_at(nc, n->line, "unsupported expression in contract");
+        out->kind = LOC_RAW;
+        out->slot = alloc_temp(nc);
+        return;
+    }
+    switch (n->kind) {
+        case N_INT: {
+            x64_mov_r64_imm64(nc->code, X64_RAX, (uint64_t)n->ival);
+            out->kind = LOC_INT;
+            out->reg = X64_RAX;
+            return;
+        }
+        case N_FLOAT: {
+            uint64_t bits;
+            double d = n->fval;
+            memcpy(&bits, &d, sizeof(bits));
+            x64_mov_r64_imm64(nc->code, X64_RAX, bits);
+            x64_movq_xmm_r64(nc->code, X64_XMM0, X64_RAX);
+            out->kind = LOC_FLOAT;
+            out->reg = X64_XMM0;
+            return;
+        }
+        case N_BOOL: {
+            x64_mov_r64_imm64(nc->code, X64_RAX, n->ival ? 1 : 0);
+            out->kind = LOC_BOOL;
+            out->reg = X64_RAX;
+            return;
+        }
+        case N_NONE: {
+            int s = alloc_temp(nc);
+            x64_mov_m64_imm32(nc->code, X64_RBP, temp_off(nc, s) + 8, NT_NIL);
+            x64_mov_r64_imm64(nc->code, X64_RAX, 0);
+            x64_mov_mem_r64(nc->code, X64_RBP, temp_off(nc, s), X64_RAX);
+            out->kind = LOC_RAW;
+            out->slot = s;
+            return;
+        }
+        case N_STR: {
+            int s = alloc_temp(nc);
+            int off = temp_off(nc, s);
+            size_t len = strlen(n->sval ? n->sval : "");
+            int idx = string_global(nc, n->sval ? n->sval : "", len);
+            x64_lea_r64_rip_symbol(nc->code, X64_RDI, nc->data[idx].name);
+            x64_mov_r64_imm64(nc->code, X64_RSI, len);
+            x64_call_symbol(nc->code, "agm_rt_str_new");
+            x64_mov_mem_r64(nc->code, X64_RBP, off, X64_RAX);
+            x64_mov_mem_r64(nc->code, X64_RBP, off + 8, X64_RDX);
+            out->kind = LOC_RAW;
+            out->slot = s;
+            return;
+        }
+        case N_NAME: {
+            /* A contract names the parameters of the function, the
+             * variables it captures and, in a postcondition, the value
+             * it returns. Any other name is unknown to the contract. */
+            if (nc->in_contract && !contract_name_ok(nc, nc->cur, n->name)) {
+                emit_fail_at(nc, n->line, "unknown name '%s' in contract", n->name);
+                int s = alloc_temp(nc);
+                int off = temp_off(nc, s);
+                x64_mov_r64_imm64(nc->code, X64_RAX, 0);
+                x64_mov_mem_r64(nc->code, X64_RBP, off, X64_RAX);
+                x64_mov_m64_imm32(nc->code, X64_RBP, off + 8, NT_NIL);
+                out->kind = LOC_RAW;
+                out->slot = s;
+                return;
+            }
+            if (!emit_load_name(nc, n->name, out)) {
+                /* The name is not known: the program stops when it reads
+                 * it, the way the interpreter stops. */
+                emit_fail_at(nc, n->line, "name '%s' is not defined", n->name);
+                int s = alloc_temp(nc);
+                int off = temp_off(nc, s);
+                x64_mov_r64_imm64(nc->code, X64_RAX, 0);
+                x64_mov_mem_r64(nc->code, X64_RBP, off, X64_RAX);
+                x64_mov_m64_imm32(nc->code, X64_RBP, off + 8, NT_NIL);
+                out->kind = LOC_RAW;
+                out->slot = s;
+            }
+            return;
+        }
+        case N_BINOP: {
+            NType ta = infer_expr(nc, nc->cur, n->a);
+            NType tb = infer_expr(nc, nc->cur, n->b);
+            Loc tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            if (emit_numeric_binop(nc, n, ta, tb, &tmp)) {
+                /* the result may have to become a whole value */
+                if (t == TY_INT || t == TY_FLOAT) { *out = tmp; return; }
+                int s = num_to_raw(nc, &tmp);
+                out->kind = LOC_RAW;
+                out->slot = s;
+                return;
+            }
+            emit_general_binop(nc, n, out);
+            return;
+        }
+        case N_UNOP: {
+            if (n->op == 1) {
+                Loc a;
+                emit_expr(nc, n->a, &a);
+                int as = num_to_raw(nc, &a);
+                int s = alloc_temp(nc);
+                call_unary(nc, "agm_rt_not", as, s);
+                out->kind = LOC_RAW;
+                out->slot = s;
+                return;
+            }
+            if (n->op == 0) {
+                NType ta = infer_expr(nc, nc->cur, n->a);
+                if (ta == TY_INT || ta == TY_FLOAT) {
+                    Loc a;
+                    emit_expr(nc, n->a, &a);
+                    if (a.kind == LOC_INT) {
+                        x64_neg_r64(nc->code, X64_RAX);
+                        out->kind = LOC_INT;
+                        out->reg = X64_RAX;
+                        return;
+                    }
+                    if (a.kind == LOC_FLOAT) {
+                        /* The sign of a double is flipped by the runtime,
+                         * which keeps the rules of the language. */
+                    }
+                }
+                Loc a;
+                emit_expr(nc, n->a, &a);
+                int as = num_to_raw(nc, &a);
+                int s = alloc_temp(nc);
+                call_unary_at(nc, "agm_rt_neg", as, s, n->line);
+                out->kind = LOC_RAW;
+                out->slot = s;
+                return;
+            }
+            /* the plus of a unary operator leaves the value alone */
+            emit_expr(nc, n->a, out);
+            return;
+        }
+        case N_COMPARE: {
+            NType ta = infer_expr(nc, nc->cur, n->a);
+            NType tb = infer_expr(nc, nc->cur, n->b);
+            Loc tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            if (emit_numeric_compare(nc, n, ta, tb, &tmp)) {
+                int s = num_to_raw(nc, &tmp);
+                out->kind = LOC_RAW;
+                out->slot = s;
+                return;
+            }
+            emit_general_compare(nc, n, out);
+            return;
+        }
+        case N_AND: case N_OR: {
+            /* The value of the operator is the value of the side that
+             * decides it: the second one when the first one lets it be
+             * read, and a boolean otherwise. */
+            int s = alloc_temp(nc);
+            int off = temp_off(nc, s);
+            Loc a;
+            emit_expr(nc, n->a, &a);
+            NType ta = infer_expr(nc, nc->cur, n->a);
+            int end = x64_label(nc->code);
+            if (n->kind == N_AND) {
+                /* The second side is read when the first one is true. */
+                int false_label = x64_label(nc->code);
+                emit_test_false(nc, &a, ta, false_label);
+                emit_expr(nc, n->b, &a);
+                int bs = num_to_raw(nc, &a);
+                x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, bs));
+                x64_mov_mem_r64(nc->code, X64_RBP, off, X64_RAX);
+                x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, bs) + 8);
+                x64_mov_mem_r64(nc->code, X64_RBP, off + 8, X64_RAX);
+                x64_jmp(nc->code, end);
+                x64_bind(nc->code, false_label);
+                /* The first side is false: the value is false. */
+                x64_mov_r64_imm64(nc->code, X64_RAX, 0);
+                x64_mov_mem_r64(nc->code, X64_RBP, off, X64_RAX);
+                x64_mov_m64_imm32(nc->code, X64_RBP, off + 8, NT_BOOL);
+            } else {
+                /* The second side is read when the first one is false. */
+                int false_label = x64_label(nc->code);
+                emit_test_false(nc, &a, ta, false_label);
+                /* The first side is true: the value is true. */
+                x64_mov_r64_imm64(nc->code, X64_RAX, 1);
+                x64_mov_mem_r64(nc->code, X64_RBP, off, X64_RAX);
+                x64_mov_m64_imm32(nc->code, X64_RBP, off + 8, NT_BOOL);
+                x64_jmp(nc->code, end);
+                x64_bind(nc->code, false_label);
+                emit_expr(nc, n->b, &a);
+                int bs = num_to_raw(nc, &a);
+                x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, bs));
+                x64_mov_mem_r64(nc->code, X64_RBP, off, X64_RAX);
+                x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, bs) + 8);
+                x64_mov_mem_r64(nc->code, X64_RBP, off + 8, X64_RAX);
+            }
+            x64_bind(nc->code, end);
+            out->kind = LOC_RAW;
+            out->slot = s;
+            return;
+        }
+        case N_COND: {
+            Loc c;
+            emit_expr(nc, n->c, &c);
+            NType tc = infer_expr(nc, nc->cur, n->c);
+            int else_label = x64_label(nc->code);
+            int end = x64_label(nc->code);
+            emit_test_false(nc, &c, tc, else_label);
+            Loc a;
+            emit_expr(nc, n->a, &a);
+            int s = alloc_temp(nc);
+            int as = num_to_raw(nc, &a);
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, as));
+            x64_mov_mem_r64(nc->code, X64_RBP, temp_off(nc, s), X64_RAX);
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, as) + 8);
+            x64_mov_mem_r64(nc->code, X64_RBP, temp_off(nc, s) + 8, X64_RAX);
+            x64_jmp(nc->code, end);
+            x64_bind(nc->code, else_label);
+            Loc b;
+            emit_expr(nc, n->b, &b);
+            int bs = num_to_raw(nc, &b);
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, bs));
+            x64_mov_mem_r64(nc->code, X64_RBP, temp_off(nc, s), X64_RAX);
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, bs) + 8);
+            x64_mov_mem_r64(nc->code, X64_RBP, temp_off(nc, s) + 8, X64_RAX);
+            x64_bind(nc->code, end);
+            out->kind = LOC_RAW;
+            out->slot = s;
+            return;
+        }
+        case N_LIST: case N_TUPLE: case N_DICT: {
+            int s = alloc_temp(nc);
+            if (n->kind == N_DICT) {
+                x64_call_symbol(nc->code, "agm_rt_dict_new");
+                store_result(nc, s);
+                for (int i = 0; i + 1 < n->nkids; i += 2) {
+                    Loc k, v;
+                    emit_expr(nc, n->kids[i], &k);
+                    int ks = num_to_raw(nc, &k);
+                    emit_expr(nc, n->kids[i + 1], &v);
+                    int vs = num_to_raw(nc, &v);
+                    /* the dictionary, the key and the value */
+                    load_raw(nc, s, X64_RDI, X64_RSI);
+                    load_raw(nc, ks, X64_RDX, X64_RCX);
+                    load_raw(nc, vs, X64_R8, X64_R9);
+                    x64_call_symbol(nc->code, "agm_rt_dict_set");
+                }
+            } else {
+                x64_call_symbol(nc->code, "agm_rt_list_new");
+                store_result(nc, s);
+                for (int i = 0; i < n->nkids; i++) {
+                    Loc v;
+                    emit_expr(nc, n->kids[i], &v);
+                    int vs = num_to_raw(nc, &v);
+                    load_raw(nc, s, X64_RDI, X64_RSI);
+                    load_raw(nc, vs, X64_RDX, X64_RCX);
+                    x64_call_symbol(nc->code, "agm_rt_list_append");
+                }
+            }
+            out->kind = LOC_RAW;
+            out->slot = s;
+            return;
+        }
+        case N_INDEX: {
+            Loc o, i;
+            emit_expr(nc, n->a, &o);
+            int os = num_to_raw(nc, &o);
+            emit_expr(nc, n->b, &i);
+            int is = num_to_raw(nc, &i);
+            int s = alloc_temp(nc);
+            load_raw(nc, os, X64_RDI, X64_RSI);
+            load_raw(nc, is, X64_RDX, X64_RCX);
+            x64_call_symbol(nc->code, "agm_rt_index");
+            store_result(nc, s);
+            out->kind = LOC_RAW;
+            out->slot = s;
+            return;
+        }
+        case N_ATTR: {
+            /* an attribute of a module the program imported */
+            Node *obj = n->a;
+            if (obj && obj->kind == N_NAME && import_find(nc, obj->name) >= 0) {
+                const NModuleFn *m = find_module_fn(obj->name, n->name);
+                if (!m) {
+                    fail(nc, n->line, "the module '%s' has no member '%s'", obj->name, n->name);
+                    out->kind = LOC_RAW;
+                    out->slot = alloc_temp(nc);
+                    return;
+                }
+                if (refuse_stats(nc, n, n->line)) {
+                    out->kind = LOC_RAW;
+                    out->slot = alloc_temp(nc);
+                    return;
+                }
+                /* the call of the member */
+                Node call;
+                memset(&call, 0, sizeof(call));
+                call.kind = N_CALL;
+                call.line = n->line;
+                emit_call_module(nc, &call, m, out);
+                return;
+            }
+            /* The attribute of a value: the runtime knows the methods of
+             * the lists, of the strings and of the dictionaries. */
+            Loc o;
+            emit_expr(nc, n->a, &o);
+            int os = num_to_raw(nc, &o);
+            int s = alloc_temp(nc);
+            int idx = string_global(nc, n->name ? n->name : "", n->name ? strlen(n->name) : 0);
+            x64_lea_r64_rip_symbol(nc->code, X64_RDI, nc->data[idx].name);
+            x64_mov_r64_imm64(nc->code, X64_RSI, n->name ? strlen(n->name) : 0);
+            x64_call_symbol(nc->code, "agm_rt_str_new");
+            /* The name of the method is the second value of the call:
+             * the tag goes to the fourth register, the payload to the
+             * third. */
+            load_raw(nc, os, X64_RDI, X64_RSI);
+            x64_mov_r64_r64(nc->code, X64_RCX, X64_RDX);
+            x64_mov_r64_r64(nc->code, X64_RDX, X64_RAX);
+            x64_call_symbol(nc->code, "agm_rt_getattr");
+            store_result(nc, s);
+            out->kind = LOC_RAW;
+            out->slot = s;
+            return;
+        }
+        case N_CALL: {
+            Node *callee = n->a;
+            if (callee && callee->kind == N_ATTR && callee->a &&
+                callee->a->kind == N_NAME &&
+                import_find(nc, callee->a->name) >= 0) {
+                const NModuleFn *m = find_module_fn(callee->a->name, callee->name);
+                if (!m) {
+                    fail(nc, n->line, "the module '%s' has no member '%s'",
+                         callee->a->name, callee->name ? callee->name : "?");
+                    out->kind = LOC_RAW;
+                    out->slot = alloc_temp(nc);
+                    return;
+                }
+                if (refuse_stats(nc, callee, n->line)) {
+                    out->kind = LOC_RAW;
+                    out->slot = alloc_temp(nc);
+                    return;
+                }
+                emit_call_module(nc, n, m, out);
+                return;
+            }
+            if (callee && callee->kind == N_NAME) {
+                NFunc *target = call_target(nc, nc->cur, callee->name);
+                if (target) { emit_call_function(nc, n, target, out); return; }
+                const NBuiltin *b = find_builtin(callee->name);
+                if (b) { emit_call_builtin(nc, n, b, out); return; }
+                if (strcmp(callee->name, "range") == 0) { emit_call_range(nc, n, out); return; }
+            }
+            /* the callee is a value */
+            Loc f;
+            emit_expr(nc, callee, &f);
+            int fs = num_to_raw(nc, &f);
+            int nargs = 0;
+            int base = emit_args(nc, n, &nargs);
+            /* The value is either a function of the program, which the
+             * runtime calls, or anything else the runtime knows. The
+             * function is a value, so it takes two registers; the array
+             * of the arguments and the count follow. */
+            x64_mov_r64_mem(nc->code, X64_RDI, X64_RBP, temp_off(nc, fs));
+            x64_mov_r64_mem(nc->code, X64_RSI, X64_RBP, temp_off(nc, fs) + 8);
+            x64_lea_r64(nc->code, X64_RDX, X64_RBP, temp_off(nc, base));
+            x64_mov_r32_imm32(nc->code, X64_RCX, nargs);
+            x64_mov_r32_imm32(nc->code, X64_R8, n->line);
+            x64_call_symbol(nc->code, "agm_rt_call_value");
+            int s = alloc_temp(nc);
+            store_result(nc, s);
+            out->kind = LOC_RAW;
+            out->slot = s;
+            return;
+        }
+        default:
+            fail(nc, n->line, "the expression is not known");
+            out->kind = LOC_RAW;
+            out->slot = alloc_temp(nc);
+            return;
+    }
+}
+
+/* ------------------------------------------------------------- the storing */
+
+/* Stores a value into a name. */
+static void emit_store_name(NComp *nc, const char *name, Loc *value, int line) {
+    NFunc *fn = nc->cur;
+    int li = -1;
+    int fi = resolve_local(fn, name, &li);
+    if (fi >= 0) {
+        NFunc *owner = nc->funcs[fi];
+        NLocal *l = &owner->locals[li];
+        if (owner == fn) {
+            if (l->cell) {
+                int s = num_to_raw(nc, value);
+                emit_cell_pointer(nc, fn, li);
+                x64_mov_r64_mem(nc->code, X64_RCX, X64_RBP, temp_off(nc, s));
+                x64_mov_mem_r64(nc->code, X64_RAX, 0, X64_RCX);
+                x64_mov_r64_mem(nc->code, X64_RCX, X64_RBP, temp_off(nc, s) + 8);
+                x64_mov_mem_r64(nc->code, X64_RAX, 8, X64_RCX);
+                return;
+            }
+            if (l->type == TY_INT || l->type == TY_BOOL) {
+                if (value->kind == LOC_INT) {
+                    x64_mov_mem_r64(nc->code, X64_RBP, l->offset, value->reg);
+                    return;
+                }
+                int s = num_to_raw(nc, value);
+                x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, s));
+                x64_mov_mem_r64(nc->code, X64_RBP, l->offset, X64_RAX);
+                return;
+            }
+            if (l->type == TY_FLOAT) {
+                if (value->kind == LOC_FLOAT) {
+                    x64_movsd_mem_xmm(nc->code, X64_RBP, l->offset, value->reg);
+                    return;
+                }
+                int s = num_to_raw(nc, value);
+                x64_movsd_xmm_mem(nc->code, X64_XMM0, X64_RBP, temp_off(nc, s));
+                x64_movsd_mem_xmm(nc->code, X64_RBP, l->offset, X64_XMM0);
+                return;
+            }
+            int s = num_to_raw(nc, value);
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, s));
+            x64_mov_mem_r64(nc->code, X64_RBP, l->offset, X64_RAX);
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, s) + 8);
+            x64_mov_mem_r64(nc->code, X64_RBP, l->offset + 8, X64_RAX);
+            return;
+        }
+        /* a capture: the cell is shared */
+        int s = num_to_raw(nc, value);
+        emit_capture(nc, fn, fi, li);
+        x64_mov_r64_mem(nc->code, X64_RCX, X64_RBP, temp_off(nc, s));
+        x64_mov_mem_r64(nc->code, X64_RAX, 0, X64_RCX);
+        x64_mov_r64_mem(nc->code, X64_RCX, X64_RBP, temp_off(nc, s) + 8);
+        x64_mov_mem_r64(nc->code, X64_RAX, 8, X64_RCX);
+        return;
+    }
+    if (global_find(nc, name) >= 0) {
+        int s = num_to_raw(nc, value);
+        emit_global_address(nc, name);
+        x64_mov_r64_mem(nc->code, X64_RCX, X64_RBP, temp_off(nc, s));
+        x64_mov_mem_r64(nc->code, X64_RAX, 0, X64_RCX);
+        x64_mov_r64_mem(nc->code, X64_RCX, X64_RBP, temp_off(nc, s) + 8);
+        x64_mov_mem_r64(nc->code, X64_RAX, 8, X64_RCX);
+        return;
+    }
+    fail(nc, line, "the name '%s' is not known", name);
+}
+
+/* ------------------------------------------------------------- the statements */
+
+/* The way out of a function.
+ *
+ * The register the body borrows belongs to the caller, by the calling
+ * convention, so it is put back before the function returns. */
+static void emit_epilogue(NComp *nc) {
+    NFunc *fn = nc->cur;
+    x64_mov_r64_mem(nc->code, X64_RBX, X64_RBP, fn->off_saved);
+    x64_mov_r64_r64(nc->code, X64_RSP, X64_RBP);
+    x64_pop_r64(nc->code, X64_RBP);
+    x64_ret(nc->code);
+}
+
+/* The value a statement leaves. */
+static void emit_return(NComp *nc, Node *value, int line) {
+    if (!value) {
+        x64_mov_r64_imm64(nc->code, X64_RAX, 0);
+        x64_mov_r32_imm32(nc->code, X64_RDX, NT_NIL);
+    } else {
+        Loc v;
+        emit_expr(nc, value, &v);
+        int s = num_to_raw(nc, &v);
+        x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, s));
+        x64_mov_r64_mem(nc->code, X64_RDX, X64_RBP, temp_off(nc, s) + 8);
+    }
+    /* The postcondition is checked after the body returns, with the
+     * returned value bound to `ret`. */
+    NFunc *fn = nc->cur;
+    if (fn->has_ensures && fn->ret_local >= 0) {
+        int li = fn->ret_local;
+        x64_mov_mem_r64(nc->code, X64_RBP, fn->locals[li].offset, X64_RAX);
+        x64_mov_mem_r64(nc->code, X64_RBP, fn->locals[li].offset + 8, X64_RDX);
+        emit_contract(nc, fn->stmt->ensures, fn, true, line);
+        /* the value comes back from the local it was put in */
+        x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, fn->locals[li].offset);
+        x64_mov_r64_mem(nc->code, X64_RDX, X64_RBP, fn->locals[li].offset + 8);
+    }
+    emit_epilogue(nc);
+}
+
+/* The definition of a function: the closure is made and put in the name. */
+static void emit_def(NComp *nc, Stmt *s) {
+    NFunc *target = NULL;
+    for (int i = 0; i < nc->nfuncs; i++)
+        if (nc->funcs[i]->stmt == s) { target = nc->funcs[i]; break; }
+    if (!target) { fail(nc, s->line, "the function is not known"); return; }
+
+    int ncells = target->nfrees;
+    int ndefaults = 0;
+    for (int i = 0; i < target->nparams; i++)
+        if (target->pdefaults[i]) ndefaults++;
+
+    /* the environment */
+    x64_mov_r32_imm32(nc->code, X64_RDI, ncells);
+    x64_mov_r32_imm32(nc->code, X64_RSI, ndefaults);
+    x64_call_symbol(nc->code, "agm_rt_alloc_env");
+    x64_mov_r64_r64(nc->code, X64_RBX, X64_RAX);    /* the environment */
+
+    /* the captured cells */
+    for (int i = 0; i < target->nfrees; i++) {
+        NFree *fr = &target->frees[i];
+        NFunc *owner = nc->funcs[fr->func];
+        if (owner == nc->cur) {
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, owner->locals[fr->local].offset);
+        } else {
+            int idx = free_index(nc->cur, fr->func, fr->local);
+            if (idx < 0) { fail(nc, s->line, "the capture is missing"); return; }
+            /* the cell comes from the environment of this function */
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, nc->cur->off_env);
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RAX, idx * 8);
+        }
+        x64_mov_mem_r64(nc->code, X64_RBX, i * 8, X64_RAX);
+    }
+
+    /* the default values */
+    int dj = 0;
+    for (int i = 0; i < target->nparams; i++) {
+        if (!target->pdefaults[i]) continue;
+        Loc v;
+        emit_expr(nc, target->pdefaults[i], &v);
+        int vs = num_to_raw(nc, &v);
+        int at = ncells * 8 + dj * 16;
+        x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, vs));
+        x64_mov_mem_r64(nc->code, X64_RBX, at, X64_RAX);
+        x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, vs) + 8);
+        x64_mov_mem_r64(nc->code, X64_RBX, at + 8, X64_RAX);
+        dj++;
+    }
+
+    /* the function itself */
+    x64_lea_r64_rip_label(nc->code, X64_RDI, target->label);
+    x64_mov_r64_r64(nc->code, X64_RSI, X64_RBX);
+    x64_mov_r32_imm32(nc->code, X64_RDX, target->nparams);
+    x64_call_symbol(nc->code, "agm_rt_make_nfunc");
+    /* the value is in rax and rdx */
+    int slot = alloc_temp(nc);
+    x64_mov_mem_r64(nc->code, X64_RBP, temp_off(nc, slot), X64_RAX);
+    x64_mov_mem_r64(nc->code, X64_RBP, temp_off(nc, slot) + 8, X64_RDX);
+    Loc v;
+    v.kind = LOC_RAW;
+    v.slot = slot;
+    emit_store_name(nc, s->name, &v, s->line);
+}
+
+static void emit_stmt_inner(NComp *nc, Stmt *s);
+
+static void emit_stmt(NComp *nc, Stmt *s) {
+    if (!s) return;
+    /* The temporaries of a statement live above the ones the statement
+     * that holds it is using: the body of a loop must not take the
+     * iterator of the loop away. */
+    int saved = nc->tmp_used;
+    emit_stmt_inner(nc, s);
+    nc->tmp_used = saved;
+}
+
+static void emit_stmt_inner(NComp *nc, Stmt *s) {
+    if (!s) return;
+    switch (s->kind) {
+        case S_EXPR: {
+            if (s->expr) {
+                Loc v;
+                emit_expr(nc, s->expr, &v);
+            }
+            return;
+        }
+        case S_EXPRLIST: {
+            for (int i = 0; i < s->nbody; i++) emit_stmt(nc, s->body[i]);
+            return;
+        }
+        case S_PASS: return;
+        case S_ASSIGN: {
+            Loc v;
+            emit_expr(nc, s->expr, &v);
+            if (s->target && s->target->kind == N_NAME) {
+                emit_store_name(nc, s->target->name, &v, s->line);
+                return;
+            }
+            if (s->target && s->target->kind == N_INDEX) {
+                int vs = num_to_raw(nc, &v);
+                Loc o, i;
+                emit_expr(nc, s->target->a, &o);
+                int os = num_to_raw(nc, &o);
+                emit_expr(nc, s->target->b, &i);
+                int is = num_to_raw(nc, &i);
+                load_raw(nc, os, X64_RDI, X64_RSI);
+                load_raw(nc, is, X64_RDX, X64_RCX);
+                load_raw(nc, vs, X64_R8, X64_R9);
+                x64_call_symbol(nc->code, "agm_rt_setindex");
+                return;
+            }
+            fail(nc, s->line, "the target of the assignment is not known");
+            return;
+        }
+        case S_AUGASSIGN: {
+            if (s->target && s->target->kind == N_NAME) {
+                Node bin;
+                memset(&bin, 0, sizeof(bin));
+                bin.kind = N_BINOP;
+                bin.op = s->op;
+                bin.line = s->line;
+                bin.a = s->target;
+                bin.b = s->expr2;
+                Loc r;
+                NType ta = infer_expr(nc, nc->cur, bin.a);
+                NType tb = infer_expr(nc, nc->cur, bin.b);
+                if (emit_numeric_binop(nc, &bin, ta, tb, &r)) {
+                    emit_store_name(nc, s->target->name, &r, s->line);
+                    return;
+                }
+                /* the general way: each side goes into its slot right
+                 * away, because the reading of the second side would
+                 * take the first one away */
+                Loc a, b;
+                emit_expr(nc, s->target, &a);
+                int as = num_to_raw(nc, &a);
+                emit_expr(nc, s->expr2, &b);
+                int bs = num_to_raw(nc, &b);
+                static const char *HELPERS[] = {
+                    "agm_rt_add", "agm_rt_sub", "agm_rt_mul", "agm_rt_div",
+                    "agm_rt_floordiv", "agm_rt_mod", NULL, "agm_rt_pow"
+                };
+                int op = s->op;
+                if (op < 0 || op > 7 || !HELPERS[op]) {
+                    fail(nc, s->line, "unknown operator");
+                    return;
+                }
+                int rs = alloc_temp(nc);
+                call_binary(nc, HELPERS[op], as, bs, rs, s->line);
+                Loc v;
+                v.kind = LOC_RAW;
+                v.slot = rs;
+                emit_store_name(nc, s->target->name, &v, s->line);
+                return;
+            }
+            fail(nc, s->line, "the target of the assignment is not known");
+            return;
+        }
+        case S_IF: {
+            Loc c;
+            emit_expr(nc, s->expr, &c);
+            NType tc = infer_expr(nc, nc->cur, s->expr);
+            int else_label = x64_label(nc->code);
+            int end = x64_label(nc->code);
+            emit_test_false(nc, &c, tc, else_label);
+            emit_block(nc, s->body, s->nbody);
+            if (s->norelse > 0) x64_jmp(nc->code, end);
+            x64_bind(nc->code, else_label);
+            if (s->norelse > 0) {
+                emit_block(nc, s->orelse, s->norelse);
+                x64_bind(nc->code, end);
+            }
+            return;
+        }
+        case S_WHILE: {
+            int start = x64_label(nc->code);
+            int end = x64_label(nc->code);
+            int old_break = nc->cur->break_label, old_cont = nc->cur->continue_label;
+            nc->cur->break_label = end;
+            nc->cur->continue_label = start;
+            x64_bind(nc->code, start);
+            Loc c;
+            emit_expr(nc, s->expr, &c);
+            NType tc = infer_expr(nc, nc->cur, s->expr);
+            emit_test_false(nc, &c, tc, end);
+            emit_block(nc, s->body, s->nbody);
+            x64_jmp(nc->code, start);
+            x64_bind(nc->code, end);
+            nc->cur->break_label = old_break;
+            nc->cur->continue_label = old_cont;
+            return;
+        }
+        case S_FOR: {
+            Loc seq;
+            emit_expr(nc, s->expr, &seq);
+            int ss = num_to_raw(nc, &seq);
+            int it = alloc_temp(nc);
+            load_raw(nc, ss, X64_RDI, X64_RSI);
+            x64_call_symbol(nc->code, "agm_rt_iter");
+            store_result(nc, it);
+            int start = x64_label(nc->code);
+            int end = x64_label(nc->code);
+            int old_break = nc->cur->break_label, old_cont = nc->cur->continue_label;
+            nc->cur->break_label = end;
+            nc->cur->continue_label = start;
+            x64_bind(nc->code, start);
+            int item = alloc_temp(nc);
+            load_raw(nc, it, X64_RDI, X64_RSI);
+            x64_lea_r64(nc->code, X64_RDX, X64_RBP, temp_off(nc, item));
+            x64_call_symbol(nc->code, "agm_rt_iter_next");
+            x64_test_r64(nc->code, X64_RAX, X64_RAX);
+            x64_jcc(nc->code, X64_E, end);
+            /* the item goes into the name */
+            if (s->target && s->target->kind == N_NAME) {
+                Loc v;
+                v.kind = LOC_RAW;
+                v.slot = item;
+                emit_store_name(nc, s->target->name, &v, s->line);
+            }
+            emit_block(nc, s->body, s->nbody);
+            x64_jmp(nc->code, start);
+            x64_bind(nc->code, end);
+            nc->cur->break_label = old_break;
+            nc->cur->continue_label = old_cont;
+            return;
+        }
+        case S_BREAK: {
+            if (nc->cur->break_label < 0) { fail(nc, s->line, "a break outside a loop"); return; }
+            x64_jmp(nc->code, nc->cur->break_label);
+            return;
+        }
+        case S_CONTINUE: {
+            if (nc->cur->continue_label < 0) { fail(nc, s->line, "a continue outside a loop"); return; }
+            x64_jmp(nc->code, nc->cur->continue_label);
+            return;
+        }
+        case S_RETURN: {
+            emit_return(nc, s->expr, s->line);
+            return;
+        }
+        case S_DEF: {
+            emit_def(nc, s);
+            return;
+        }
+        case S_ASSERT: {
+            Loc c;
+            emit_expr(nc, s->expr, &c);
+            NType tc = infer_expr(nc, nc->cur, s->expr);
+            int bad = x64_label(nc->code);
+            int after = x64_label(nc->code);
+            emit_test_false(nc, &c, tc, bad);
+            x64_jmp(nc->code, after);
+            x64_bind(nc->code, bad);
+            emit_fail_at(nc, s->line, "assertion failed");
+            x64_bind(nc->code, after);
+            return;
+        }
+        case S_IMPORT: {
+            import_add(nc, s->name);
+            return;
+        }
+        case S_GLOBAL: return;
+        case S_PARFOR: {
+            fail(nc, s->line, "the parallel loops are not in the native backend yet");
+            return;
+        }
+        case S_PARASSIGN: {
+            fail(nc, s->line, "the parallel loops are not in the native backend yet");
+            return;
+        }
+        default:
+            fail(nc, s->line, "the statement is not known");
+            return;
+    }
+}
+
+static void emit_block(NComp *nc, Stmt **body, int nbody) {
+    for (int i = 0; i < nbody; i++) emit_stmt(nc, body[i]);
+}
+
+/* ------------------------------------------------------------- the memory */
+
+/* Releases what the compiler holds.
+ *
+ * The tree of the program belongs to the caller, and so do the
+ * statements of the functions: only what the compiler made for itself
+ * is released here. */
+static void comp_free(NComp *nc) {
+    for (int i = 0; i < nc->nfuncs; i++) {
+        NFunc *fn = nc->funcs[i];
+        free(fn->name);
+        for (int p = 0; p < fn->nparams; p++) free(fn->pnames[p]);
+        free(fn->pnames);
+        free(fn->pdefaults);
+        free(fn->ptypes);
+        free(fn->plocal);
+        for (int j = 0; j < fn->nlocals; j++) free(fn->locals[j].name);
+        free(fn->locals);
+        for (int j = 0; j < fn->nfrees; j++) free(fn->frees[j].name);
+        free(fn->frees);
+        free(fn);
+    }
+    free(nc->funcs);
+    for (int i = 0; i < nc->nglobals; i++) free(nc->gnames[i]);
+    free(nc->gnames);
+    for (int i = 0; i < nc->nimports; i++) free(nc->imports[i]);
+    free(nc->imports);
+    for (int i = 0; i < nc->ndata; i++) {
+        free((void *)nc->data[i].name);
+        free((void *)nc->data[i].bytes);
+    }
+    free(nc->data);
+    free(nc->types.s);
+    free(nc->mstmt);
+    x64_free(nc->code);
+    nc->code = NULL;
+}
+
+/* --------------------------------------------------------- the diagnostic */
+
+/* The names of the types, for the diagnostic. The order is the order of
+ * the enumeration of the types. */
+static const char *TYPE_NAMES[] = {
+    "any", "int", "float", "num", "bool", "str", "list", "dict", "tuple",
+    "none", "func", "iter"
+};
+
+/* Writes what the compiler inferred: the functions, their locals, the
+ * cells they live in and the names they capture. */
+static void dump_types(NComp *nc) {
+    for (int i = 0; i < nc->nfuncs; i++) {
+        NFunc *fn = nc->funcs[i];
+        if (!fn->stmt) continue;
+        fprintf(stderr, "fn %s%s rettype=%s temps=%d/%d frame=%d\n", fn->name,
+                fn->generic ? " (used as a value)" : "",
+                TYPE_NAMES[fn->rettype], fn->max_tmp, fn->temp_slots,
+                fn->local_area + fn->temp_slots * 16 + 32);
+        for (int j = 0; j < fn->nlocals; j++) {
+            NLocal *l = &fn->locals[j];
+            fprintf(stderr, "   local %s type=%s%s%s offset=%d\n", l->name,
+                    TYPE_NAMES[l->type],
+                    l->cell ? " cell" : "",
+                    l->param >= 0 ? " parameter" : "",
+                    l->offset);
+        }
+        for (int j = 0; j < fn->nfrees; j++) {
+            NFree *fr = &fn->frees[j];
+            fprintf(stderr, "   capture %s of %s\n", fr->name,
+                    nc->funcs[fr->func]->name);
+        }
+    }
+}
+
+/* -------------------------------------------------------------- the driver */
+
+/* Collects the functions of the program. */
+static void collect_funcs(NComp *nc, Stmt **body, int nbody, NFunc *parent) {
+    for (int i = 0; i < nbody; i++) {
+        Stmt *s = body[i];
+        if (s->kind == S_DEF) {
+            NFunc *fn = func_new(nc, s->name);
+            fn->stmt = s;
+            fn->parent = parent;
+            int nparams = s->params ? s->params->nkids : 0;
+            fn->nparams = nparams;
+            fn->pnames = xcalloc((size_t)(nparams ? nparams : 1), sizeof(char *));
+            fn->pdefaults = xcalloc((size_t)(nparams ? nparams : 1), sizeof(Node *));
+            fn->ptypes = xcalloc((size_t)(nparams ? nparams : 1), sizeof(NType));
+            fn->plocal = xcalloc((size_t)(nparams ? nparams : 1), sizeof(int));
+            for (int p = 0; p < nparams; p++) {
+                Node *entry = s->params->kids[p];
+                fn->pnames[p] = agmt_xstrdup(entry->kids[0]->name);
+                Node *d = entry->kids[2];
+                fn->pdefaults[p] = (d && d->kind != N_NONE) ? d : NULL;
+                fn->ptypes[p] = TY_NONE;
+                fn->plocal[p] = -1;
+            }
+            collect_funcs(nc, s->body, s->nbody, fn);
+        } else {
+            collect_funcs(nc, s->body, s->nbody, parent);
+            collect_funcs(nc, s->orelse, s->norelse, parent);
+        }
+    }
+}
+
+/* The names a function reads that it does not bind. */
+static void compute_frees(NComp *nc, NFunc *fn);
+
+static void propagate_capture(NFunc *from, NFunc *owner, int local, const char *name) {
+    if (!from || from == owner) return;
+    free_add(from, owner->index, local, name);
+    owner->locals[local].cell = 1;
+    propagate_capture(from->parent, owner, local, name);
+}
+
+static void compute_frees(NComp *nc, NFunc *fn) {
+    (void)nc;
+    char **names = NULL;
+    int n = 0;
+    scan_stmt_names(fn->stmt, &names, &n);
+    for (int i = 0; i < n; i++) {
+        if (local_find(fn, names[i]) >= 0) continue;
+        NFunc *owner = NULL;
+        int li = -1;
+        for (NFunc *f = fn->parent; f; f = f->parent) {
+            int j = local_find(f, names[i]);
+            if (j >= 0) { owner = f; li = j; break; }
+        }
+        if (!owner) continue;
+        free_add(fn, owner->index, li, names[i]);
+        owner->locals[li].cell = 1;
+        propagate_capture(fn->parent, owner, li, names[i]);
+    }
+    for (int i = 0; i < n; i++) free(names[i]);
+    free(names);
+}
+
+/* The names a function declares global.
+ *
+ * The declaration belongs to the function that holds it: a nested
+ * function has its own. */
+static void collect_globals_decl(Stmt **body, int nbody, char ***names, int *n_names) {
+    for (int i = 0; i < nbody; i++) {
+        Stmt *s = body[i];
+        if (!s) continue;
+        if (s->kind == S_GLOBAL) {
+            if (s->name) {
+                bool seen = false;
+                for (int j = 0; j < *n_names; j++)
+                    if (strcmp((*names)[j], s->name) == 0) { seen = true; break; }
+                if (!seen) {
+                    *names = realloc(*names, sizeof(char *) * (size_t)(*n_names + 1));
+                    if (!*names) abort();
+                    (*names)[(*n_names)++] = agmt_xstrdup(s->name);
+                }
+            }
+            continue;
+        }
+        if (s->kind == S_DEF) continue;   /* the nested function has its own */
+        collect_globals_decl(s->body, s->nbody, names, n_names);
+        collect_globals_decl(s->orelse, s->norelse, names, n_names);
+    }
+}
+
+static bool is_declared_global(char **names, int n, const char *name) {
+    for (int i = 0; i < n; i++)
+        if (strcmp(names[i], name) == 0) return true;
+    return false;
+}
+
+/* The definitions the body of a function holds.
+ *
+ * The body of a nested function belongs to the nested function, so the
+ * walk stops there. */
+static void collect_defs(Stmt **body, int nbody, Stmt ***defs, int *n_defs) {
+    for (int i = 0; i < nbody; i++) {
+        Stmt *s = body[i];
+        if (!s) continue;
+        if (s->kind == S_DEF) {
+            *defs = realloc(*defs, sizeof(Stmt *) * (size_t)(*n_defs + 1));
+            if (!*defs) abort();
+            (*defs)[(*n_defs)++] = s;
+            continue;
+        }
+        collect_defs(s->body, s->nbody, defs, n_defs);
+        collect_defs(s->orelse, s->norelse, defs, n_defs);
+    }
+}
+
+/* True when an enclosing function binds the name.
+ *
+ * A name an enclosing function binds stays that binding: an assignment
+ * inside a closure writes through to it, the way the interpreter does. */
+static bool bound_in_ancestor(NFunc *fn, const char *name) {
+    for (NFunc *p = fn->parent; p; p = p->parent)
+        if (local_find(p, name) >= 0) return true;
+    return false;
+}
+
+/* The names the body of a function binds. */
+static void collect_locals(NComp *nc, NFunc *fn) {
+    /* A name the function declares global belongs to the module, not to
+     * the function: it must not become a local of the function. */
+    char **gnames = NULL;
+    int ngnames = 0;
+    collect_globals_decl(fn->stmt->body, fn->stmt->nbody, &gnames, &ngnames);
+    char **names = NULL;
+    int n = 0;
+    collect_bound(fn->stmt->body, fn->stmt->nbody, &names, &n);
+    for (int i = 0; i < n; i++) {
+        if (!is_declared_global(gnames, ngnames, names[i]) &&
+            !bound_in_ancestor(fn, names[i]))
+            local_add(fn, names[i]);
+        free(names[i]);
+    }
+    free(names);
+    for (int i = 0; i < ngnames; i++) free(gnames[i]);
+    free(gnames);
+
+    /* The names that hold a definition know which function they hold:
+     * a call of such a name goes straight to it. */
+    Stmt **defs = NULL;
+    int ndefs = 0;
+    collect_defs(fn->stmt->body, fn->stmt->nbody, &defs, &ndefs);
+    for (int i = 0; i < ndefs; i++) {
+        int li = local_find(fn, defs[i]->name);
+        if (li < 0) continue;
+        for (int j = 0; j < nc->nfuncs; j++) {
+            if (nc->funcs[j]->stmt == defs[i]) {
+                fn->locals[li].def = j;
+                break;
+            }
+        }
+    }
+    free(defs);
+}
+
+/* The names the program binds at the module level: they are the globals. */
+static void collect_globals(NComp *nc, Program *prog) {
+    char **names = NULL;
+    int n = 0;
+    collect_bound(prog->stmts, prog->nstmts, &names, &n);
+    for (int i = 0; i < n; i++) {
+        global_add(nc, names[i]);
+        free(names[i]);
+    }
+    free(names);
+}
+
+/* Marks the functions that are used as a value: they must stay general,
+ * because the runtime may call them with dual numbers. */
+static void mark_used_as_value(NComp *nc, Node *n, int in_call);
+
+static void mark_stmt_used(NComp *nc, Stmt *s) {
+    if (!s) return;
+    mark_used_as_value(nc, s->expr, 0);
+    mark_used_as_value(nc, s->expr2, 0);
+    mark_used_as_value(nc, s->target, 0);
+    for (int i = 0; i < s->nbody; i++) mark_stmt_used(nc, s->body[i]);
+    for (int i = 0; i < s->norelse; i++) mark_stmt_used(nc, s->orelse[i]);
+}
+
+static void mark_used_as_value(NComp *nc, Node *n, int in_call) {
+    if (!n) return;
+    if (n->kind == N_NAME && !in_call) {
+        for (int i = 0; i < nc->nfuncs; i++) {
+            NFunc *f = nc->funcs[i];
+            if (f->stmt && strcmp(f->name, n->name) == 0) f->generic = 1;
+        }
+    }
+    if (n->kind == N_CALL) {
+        mark_used_as_value(nc, n->a, 1);
+        for (int i = 0; i < n->nkids; i++) mark_used_as_value(nc, n->kids[i], 0);
+        return;
+    }
+    for (int i = 0; i < n->nkids; i++) mark_used_as_value(nc, n->kids[i], in_call);
+    mark_used_as_value(nc, n->a, in_call);
+    mark_used_as_value(nc, n->b, in_call);
+    mark_used_as_value(nc, n->c, in_call);
+}
+
+/* The frame of a function: the locals first, then the temporaries.
+ *
+ * The frame grows downwards, so every slot is below the frame pointer.
+ * The locals sit right under it, and the temporaries under them. */
+/* How many nodes an expression holds. The compiler needs to know how
+ * many temporary slots a function must have before it writes the
+ * body, so the size of the area is settled with this count. */
+static int count_expr(Node *n) {
+    if (!n) return 0;
+    int c = 1;
+    c += count_expr(n->a);
+    c += count_expr(n->b);
+    c += count_expr(n->c);
+    for (int i = 0; i < n->nkids; i++) c += count_expr(n->kids[i]);
+    return c;
+}
+
+/* The same for a statement. The body of a function belongs to the
+ * function, not to the statement that defines it. */
+static int count_stmt(Stmt *s) {
+    if (!s) return 0;
+    int c = 1;
+    if (s->kind != S_DEF) {
+        for (int i = 0; i < s->nbody; i++) c += count_stmt(s->body[i]);
+        for (int i = 0; i < s->norelse; i++) c += count_stmt(s->orelse[i]);
+
+    }
+    c += count_expr(s->expr);
+    c += count_expr(s->expr2);
+    c += count_expr(s->target);
+    c += count_expr(s->requires);
+    c += count_expr(s->ensures);
+    c += count_expr(s->params);
+    return c;
+}
+
+/* ------------------------------------------------------------ the contracts */
+
+/* The forms a contract may take. The interpreter allows nothing else:
+ * a contract may not call a function, index a collection, build a
+ * collection or read an attribute. */
+static bool contract_form_ok(int kind) {
+    switch (kind) {
+        case N_INT: case N_FLOAT: case N_STR: case N_BOOL: case N_NONE:
+        case N_NAME: case N_UNOP: case N_BINOP: case N_COMPARE:
+        case N_AND: case N_OR:
+            return true;
+        default:
+            return false;
+    }
+}
+
+/* The names a contract may mention: the parameters of the function, the
+ * variables it captures and, in a postcondition, the value it returns.
+ * The interpreter allows nothing else. */
+static bool contract_name_ok(NComp *nc, NFunc *fn, const char *name) {
+    int li = -1;
+    int fi = resolve_local(fn, name, &li);
+    if (fi < 0) return false;
+    if (fi == fn->index) {
+        /* A local of the function: only a parameter will do. The value
+         * the function returns is a name of its own, and it is only
+         * there for a postcondition. */
+        if (li == fn->ret_local) return nc->contract_has_ret;
+        return fn->locals[li].param >= 0;
+    }
+    return true;    /* a capture */
+}
+
+/* Checks a contract of a function.
+ *
+ * The expression is written in the scope of the function: its
+ * parameters are the locals of the frame and the variables it captures
+ * are the cells of the environment. A precondition that does not hold
+ * is reported at the line of the call, which the caller left in the
+ * frame; a postcondition that does not hold is reported at the line of
+ * the return. */
+static void emit_contract(NComp *nc, Node *expr, NFunc *fn, bool post, int line) {
+    if (!expr) return;
+    bool outer_post = nc->contract_has_ret;
+    bool outer_contract = nc->in_contract;
+    nc->in_contract = true;
+    nc->contract_has_ret = post;
+
+    Loc l;
+    memset(&l, 0, sizeof(l));
+    emit_expr(nc, expr, &l);
+    NType t = infer_expr(nc, fn, expr);
+
+    nc->in_contract = outer_contract;
+    nc->contract_has_ret = outer_post;
+
+    int bad = x64_label(nc->code);
+    int after = x64_label(nc->code);
+    emit_test_false(nc, &l, t, bad);
+    x64_jmp(nc->code, after);
+    x64_bind(nc->code, bad);
+    if (post)
+        emit_fail_at(nc, line, "contract violation: 'ensures' failed");
+    else
+        emit_fail_at_frame(nc, fn->off_line, "contract violation: 'requires' failed");
+    x64_bind(nc->code, after);
+}
+
+static void layout_frame(NComp *nc, NFunc *fn) {
+    (void)nc;
+    /* The three registers the caller leaves the arguments in come first,
+     * right under the frame pointer: the body calls the runtime before
+     * it reads them, and the runtime would take them away. */
+    fn->off_saved = -8;
+    fn->off_args = -16;
+    fn->off_env = -24;
+    fn->off_count = -32;
+    /* The line of the call travels with the call: a contract that does
+     * not hold is reported at the place the call was made. */
+    fn->off_line = -40;
+    int off = 40;
+    for (int i = 0; i < fn->nlocals; i++) {
+        NLocal *l = &fn->locals[i];
+        if (l->cell) off += 8;
+        else if (l->type == TY_INT || l->type == TY_BOOL || l->type == TY_FLOAT) off += 8;
+        else off += 16;
+        l->offset = -off;
+    }
+    fn->local_area = off;
+
+    /* The temporaries come under the locals. Every node of the body
+     * can need a few slots, and the slots of the statements that hold
+     * each other stay alive, so the area is sized with the count of
+     * the nodes of the body. */
+    int nodes = fn->stmt ? count_stmt(fn->stmt) : 16;
+    fn->temp_slots = 64 + 4 * nodes;
+    fn->temp_base = -(fn->local_area + fn->temp_slots * 16);
+}
+
+/* The body of a function. */
+static void emit_function(NComp *nc, NFunc *fn) {
+    nc->cur = fn;
+    nc->tmp_used = 0;
+    x64_bind(nc->code, fn->label);
+
+    /* the frame */
+    x64_push_r64(nc->code, X64_RBP);
+    x64_mov_r64_r64(nc->code, X64_RBP, X64_RSP);
+    /* the stack is brought into line, so that every call is made the way
+     * the calling convention asks */
+    x64_u8(nc->code, 0x48);
+    x64_u8(nc->code, 0x83);
+    x64_u8(nc->code, 0xe4);
+    x64_u8(nc->code, 0xf0);
+    x64_u8(nc->code, 0x48);
+    x64_u8(nc->code, 0x81);
+    x64_u8(nc->code, 0xec);
+    size_t at;
+    x64_reserve(nc->code, 4, &at);
+    fn->frame_patch = at;
+
+    /* The register the body borrows belongs to the caller, by the
+     * calling convention: it is kept in the frame and put back on the
+     * way out. */
+    x64_mov_mem_r64(nc->code, X64_RBP, fn->off_saved, X64_RBX);
+
+    /* The three registers the caller leaves the arguments in are kept in
+     * the frame: the body calls the runtime before it reads them, and
+     * the runtime would take them away. */
+    x64_mov_mem_r64(nc->code, X64_RBP, fn->off_args, X64_RDI);
+    x64_mov_mem_r64(nc->code, X64_RBP, fn->off_env, X64_RSI);
+    x64_mov_mem_r64(nc->code, X64_RBP, fn->off_count, X64_RDX);
+
+    /* The line of the call is kept as well: a contract that does not
+     * hold is reported at the place the call was made. Only a function
+     * with a precondition needs it. */
+    if (fn->has_requires)
+        x64_mov_mem_r64(nc->code, X64_RBP, fn->off_line, X64_RCX);
+
+    /* The runtime learns the path of the program, so that a failure
+     * names the place it happened, the way the interpreter names it. */
+    if (fn == nc->mainfn && nc->source) {
+        char name[64];
+        snprintf(name, sizeof(name), "agmt.path.%d", nc->ndata);
+        data_add(nc, name, (const uint8_t *)nc->source, strlen(nc->source) + 1, 1, 0);
+        x64_lea_r64_rip_symbol(nc->code, X64_RDI, name);
+        x64_call_symbol(nc->code, "agm_rt_set_path");
+    }
+
+    /* the cells of the captured locals */
+    for (int i = 0; i < fn->nlocals; i++) {
+        if (!fn->locals[i].cell) continue;
+        x64_call_symbol(nc->code, "agm_rt_new_cell");
+        x64_mov_mem_r64(nc->code, X64_RBP, fn->locals[i].offset, X64_RAX);
+    }
+
+    /* The parameters. An argument that the caller did not give comes
+     * from the default values of the closure. */
+    int dj = 0;
+    for (int i = 0; i < fn->nparams; i++) {
+        int li = fn->plocal[i];
+        if (li < 0) continue;
+        NLocal *l = &fn->locals[li];
+        int from_args = x64_label(nc->code);
+        int store = x64_label(nc->code);
+        /* The count of the arguments is in the frame. */
+        x64_mov_r64_mem(nc->code, X64_RDX, X64_RBP, fn->off_count);
+        x64_mov_r32_imm32(nc->code, X64_RCX, i + 1);
+        x64_cmp_r64(nc->code, X64_RDX, X64_RCX);   /* the flags of the count */
+        x64_jcc(nc->code, X64_AE, from_args);
+        if (l->param >= 0 && fn->pdefaults[i]) {
+            /* the default value is in the environment */
+            int at = fn->nfrees * 8 + dj * 16;
+            x64_mov_r64_mem(nc->code, X64_RSI, X64_RBP, fn->off_env);
+            x64_mov_r64_mem(nc->code, X64_RAX, X64_RSI, at);
+            x64_mov_r64_mem(nc->code, X64_RCX, X64_RSI, at + 8);
+            dj++;
+        } else {
+            x64_mov_r64_imm64(nc->code, X64_RAX, 0);
+            x64_mov_r32_imm32(nc->code, X64_RCX, NT_NIL);
+        }
+        x64_jmp(nc->code, store);
+        x64_bind(nc->code, from_args);
+        /* the value the caller gave */
+        x64_mov_r64_mem(nc->code, X64_RDI, X64_RBP, fn->off_args);
+        x64_mov_r64_mem(nc->code, X64_RAX, X64_RDI, i * 16);
+        x64_mov_r64_mem(nc->code, X64_RCX, X64_RDI, i * 16 + 8);
+        x64_bind(nc->code, store);
+        if (l->cell) {
+            x64_mov_r64_mem(nc->code, X64_RDX, X64_RBP, l->offset);
+            x64_mov_mem_r64(nc->code, X64_RDX, 0, X64_RAX);
+            x64_mov_mem_r64(nc->code, X64_RDX, 8, X64_RCX);
+        } else if (l->type == TY_INT || l->type == TY_BOOL || l->type == TY_FLOAT) {
+            x64_mov_mem_r64(nc->code, X64_RBP, l->offset, X64_RAX);
+        } else {
+            x64_mov_mem_r64(nc->code, X64_RBP, l->offset, X64_RAX);
+            x64_mov_mem_r64(nc->code, X64_RBP, l->offset + 8, X64_RCX);
+        }
+    }
+
+    /* The precondition is checked before the body runs, at the line of
+     * the call that brought the function here. */
+    if (fn->has_requires)
+        emit_contract(nc, fn->stmt->requires, fn, false, 0);
+
+    /* the body */
+    emit_block(nc, fn->stmt->body, fn->stmt->nbody);
+
+    if (fn == nc->mainfn) {
+        x64_mov_r32_imm32(nc->code, X64_RDI, 0);
+        x64_call_symbol(nc->code, "agm_rt_exit");
+    }
+
+    /* the function ends without a value */
+    x64_mov_r64_imm64(nc->code, X64_RAX, 0);
+    x64_mov_r32_imm32(nc->code, X64_RDX, NT_NIL);
+    emit_epilogue(nc);
+
+    /* The size of the frame is known now. */
+    int frame = fn->frame;
+    x64_patch32(nc->code, fn->frame_patch, (uint32_t)frame);
+
+    /* The body must have fitted in the area of the temporaries. */
+    if (fn->max_tmp + 8 > fn->temp_slots)
+        fail(nc, 0, "the function '%s' is too deep", fn->name ? fn->name : "?");
+}
+
+/* The whole program. */
+bool agmt_native_build(Program *prog, const char *out_path,
+                        char *err, size_t errlen) {
+    NComp nc;
+    memset(&nc, 0, sizeof(nc));
+    nc.code = x64_new();
+    tm_init(&nc.types);
+    nc.mainfn = func_new(&nc, "__main__");
+    /* The module level is a function of its own: it holds the globals
+     * and runs the statements of the program. */
+    Stmt *mstmt = xcalloc(1, sizeof(Stmt));
+    mstmt->kind = S_EXPRLIST;
+    mstmt->nbody = prog->nstmts;
+    mstmt->body = prog->stmts;
+    nc.mainfn->stmt = mstmt;
+    nc.mstmt = mstmt;
+
+    nc.source = prog->source_path;
+    collect_globals(&nc, prog);
+    collect_funcs(&nc, prog->stmts, prog->nstmts, NULL);
+
+    /* the locals of every function */
+    for (int i = 0; i < nc.nfuncs; i++)
+        if (nc.funcs[i]->stmt && nc.funcs[i] != nc.mainfn)
+            collect_locals(&nc, nc.funcs[i]);
+
+    /* the parameters are locals too */
+    for (int i = 0; i < nc.nfuncs; i++) {
+        NFunc *fn = nc.funcs[i];
+        if (!fn->stmt) continue;
+        for (int p = 0; p < fn->nparams; p++) {
+            fn->plocal[p] = local_add(fn, fn->pnames[p]);
+            /* the local knows it is a parameter, so that the prologue
+             * knows which default value belongs to it */
+            fn->locals[fn->plocal[p]].param = p;
+        }
+    }
+
+    /* the captures */
+    for (int i = 0; i < nc.nfuncs; i++)
+        if (nc.funcs[i]->stmt) compute_frees(&nc, nc.funcs[i]);
+
+    /* The contracts. A postcondition names the value the function
+     * returns `ret`, so the function needs a local of that name. A
+     * parameter or a capture of that name takes its place: the
+     * contract then means that one, the way the interpreter reads it. */
+    for (int i = 0; i < nc.nfuncs; i++) {
+        NFunc *fn = nc.funcs[i];
+        if (!fn->stmt || fn->stmt->kind != S_DEF) continue;
+        fn->has_requires = fn->stmt->requires != NULL;
+        fn->has_ensures = fn->stmt->ensures != NULL;
+        if (!fn->has_ensures) continue;
+        bool taken = false;
+        for (int p = 0; p < fn->nparams; p++)
+            if (fn->pnames[p] && strcmp(fn->pnames[p], "ret") == 0) taken = true;
+        for (int f = 0; f < fn->nfrees; f++)
+            if (fn->frees[f].name && strcmp(fn->frees[f].name, "ret") == 0) taken = true;
+        if (taken) continue;
+        fn->ret_local = local_add(fn, "ret");
+        fn->locals[fn->ret_local].type = TY_NONE;
+    }
+
+    /* the functions that are used as a value stay general */
+    for (int i = 0; i < nc.nfuncs; i++) {
+        NFunc *fn = nc.funcs[i];
+        if (!fn->stmt) continue;
+        mark_stmt_used(&nc, fn->stmt);
+    }
+
+    /* the types */
+    for (int round = 0; round < 8; round++) {
+        bool changed = false;
+        for (int i = 0; i < nc.nfuncs; i++) {
+            if (!nc.funcs[i]->stmt) continue;
+            infer_function(&nc, nc.funcs[i]);
+        }
+        for (int i = 0; i < nc.nfuncs; i++) {
+            NFunc *fn = nc.funcs[i];
+            if (!fn->stmt) continue;
+            unify_calls(&nc, fn, fn->stmt->body, fn->stmt->nbody, &changed);
+        }
+        if (!changed) break;
+    }
+
+    /* the frames */
+    for (int i = 0; i < nc.nfuncs; i++)
+        layout_frame(&nc, nc.funcs[i]);
+
+    /* the globals become named data */
+    for (int i = 0; i < nc.nglobals; i++) {
+        static const uint8_t zero[16] = {0};
+        data_add(&nc, nc.gnames[i], zero, 16, 16, 1);
+    }
+
+    /* the code */
+    emit_function(&nc, nc.mainfn);
+    for (int i = 0; i < nc.nfuncs; i++) {
+        if (!nc.funcs[i]->stmt || nc.funcs[i] == nc.mainfn) continue;
+        emit_function(&nc, nc.funcs[i]);
+    }
+
+    if (getenv("AGMT_DUMP_TYPES")) dump_types(&nc);
+
+    if (nc.failed) {
+        snprintf(err, errlen, "%s", nc.err);
+        comp_free(&nc);
+        return false;
+    }
+
+    /* The size of every frame is known now. */
+    for (int i = 0; i < nc.nfuncs; i++) {
+        NFunc *fn = nc.funcs[i];
+        int frame = fn->local_area + fn->temp_slots * 16 + 32;
+        frame = (frame + 15) & ~15;
+        if (frame < 32) frame = 32;
+        fn->frame = frame;
+        x64_patch32(nc.code, fn->frame_patch, (uint32_t)frame);
+    }
+
+    /* The program needs the runtime library of AGMtMC. */
+    static const char *needed[] = { "libagmtmc_rt.so" };
+    ElfProgram ep;
+    memset(&ep, 0, sizeof(ep));
+    ep.data = nc.data;
+    ep.ndata = nc.ndata;
+    ep.needed = needed;
+    ep.nneeded = 1;
+    ep.runpath = AGMTMC_RUNTIME_PATH;
+
+    int entry = x64_label_offset(nc.code, nc.mainfn->label);
+    if (entry < 0) entry = 0;
+
+    bool ok = elf_write_executable(out_path, nc.code, NULL, 0, 0, (size_t)entry,
+                                   &ep, err, errlen);
+    comp_free(&nc);
+    return ok;
+}

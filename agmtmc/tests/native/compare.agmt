@@ -1,0 +1,13 @@
+# The comparisons of the language.
+a = 7
+b = 3
+print(a < b)
+print(a <= b)
+print(a > b)
+print(a >= b)
+print(a == b)
+print(a != b)
+print(a < 3.5)
+print(a == 7.0)
+print("abc" < "abd")
+print("abc" == "abc")

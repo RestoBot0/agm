@@ -1,5 +1,6 @@
 /* AGMtMC command line driver. */
 #include "agmtmc.h"
+#include "native.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -370,57 +371,18 @@ int main(int argc, char **argv) {
             fprintf(stderr, "agmtmc: %s: %s\n", path, err);
             return 2;
         }
-        AgmCtx *ctx = agmt_ctx_new();
-        Module *mod = agmt_xmalloc(sizeof(Module));
-        memset(mod, 0, sizeof(*mod));
-        if (entry && entry[0]) mod->entry_name = agmt_xstrdup(entry);
-        if (!agmt_compile(prog, ctx, mod, err, sizeof(err))) {
+        if (entry && entry[0]) {
+            fprintf(stderr, "agmtmc: the native backend has no named entry points yet\n");
+            return 2;
+        }
+        /* The native backend writes the executable itself: the program is
+         * machine code, and no bytecode machine takes part in the run. */
+        if (!agmt_native_build(prog, out, err, sizeof(err))) {
             fprintf(stderr, "agmtmc: %s: %s\n", path, err);
+            agmt_program_free(prog);
             return 2;
         }
-        char cfile[1024];
-        snprintf(cfile, sizeof(cfile), "%s.agmt.c", out);
-        if (!agmt_aot_emit(prog, ctx, mod, cfile, err, sizeof(err))) {
-            fprintf(stderr, "agmtmc: %s\n", err);
-            return 2;
-        }
-        char cmdline[8192];
-        /* Link the generated translation unit with the AGMtMC runtime.
-         * Only the runtime pieces are listed: src/main.c is the driver for
-         * the compiler itself and would clash with the generated main().
-         * When the runtime archive has been built, it is used instead of
-         * rebuilding the runtime from source. */
-        char lib[1024];
-#ifdef AGMTMC_ROOT_DIR
-        snprintf(lib, sizeof(lib), "%s/lib/libagmtmc_rt.a", AGMTMC_ROOT_DIR);
-#else
-        /* Without the configured root the archive is looked for next to the
-         * source directory, which is how the tree is laid out. */
-        snprintf(lib, sizeof(lib), "%s/../lib/libagmtmc_rt.a",
-                 AGMTMC_SRC_DIR[0] ? AGMTMC_SRC_DIR : ".");
-#endif
-        struct stat st;
-        if (stat(lib, &st) == 0) {
-            snprintf(cmdline, sizeof(cmdline),
-                     "cc -O2 -std=c11 -D_GNU_SOURCE -I '%s' -o '%s' '%s' '%s' -lm -lpthread",
-                     AGMTMC_SRC_DIR, out, cfile, lib);
-        } else {
-            snprintf(cmdline, sizeof(cmdline),
-                     "cc -O2 -std=c11 -D_GNU_SOURCE -I '%s' -o '%s' '%s' "
-                     "'%s'/value.c '%s'/arith.c '%s'/vm.c '%s'/contract.c '%s'/rls.c "
-                     "'%s'/modules.c '%s'/ad.c '%s'/wave.c '%s'/ast.c '%s'/tier.c '%s'/rt_main.c "
-                     "-lm -lpthread",
-                     AGMTMC_SRC_DIR, out, cfile,
-                     AGMTMC_SRC_DIR, AGMTMC_SRC_DIR, AGMTMC_SRC_DIR, AGMTMC_SRC_DIR,
-                     AGMTMC_SRC_DIR, AGMTMC_SRC_DIR, AGMTMC_SRC_DIR, AGMTMC_SRC_DIR,
-                     AGMTMC_SRC_DIR, AGMTMC_SRC_DIR, AGMTMC_SRC_DIR);
-        }
-        int rc = system(cmdline);
-        unlink(cfile);
-        if (rc != 0) {
-            fprintf(stderr, "agmtmc: native compilation failed\n");
-            return 2;
-        }
+        agmt_program_free(prog);
         fprintf(stderr, "agmtmc: built %s\n", out);
         return 0;
     }

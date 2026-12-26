@@ -241,7 +241,13 @@ def check_aot():
     if build.returncode != 0:
         return False, "the ahead-of-time build failed: %s" % build.stderr.strip()
     interp = subprocess.run([BIN, "run", src], capture_output=True, text=True)
-    native = subprocess.run([out], capture_output=True, text=True)
+    # The native program is machine code: the sweep of the sanitizers
+    # hands it the runtime of the sanitizer through AGMT_NATIVE_PRELOAD.
+    env = dict(os.environ)
+    pre = os.environ.get("AGMT_NATIVE_PRELOAD")
+    if pre:
+        env["LD_PRELOAD"] = pre
+    native = subprocess.run([out], capture_output=True, text=True, env=env)
     if native.returncode != interp.returncode:
         return False, "the native program exited with %d, the interpreter with %d" % (
             native.returncode, interp.returncode)

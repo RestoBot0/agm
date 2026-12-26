@@ -1,0 +1,27 @@
+# The augmented assignments.
+a = 10
+a += 5
+print(a)
+a -= 3
+print(a)
+a *= 2
+print(a)
+a /= 4
+print(a)
+a **= 2
+print(a)
+
+b = 7
+b %= 3
+print(b)
+
+# The augmented assignment on a list.
+xs = [1, 2]
+xs += [3]
+print(xs)
+
+# The augmented assignment on a name of a module.
+top = 0
+top += 1
+top += 2
+print(top)

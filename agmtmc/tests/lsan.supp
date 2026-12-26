@@ -1,0 +1,25 @@
+# The leak check of the sanitizers.
+#
+# The native tier has no way of releasing what it makes: the generated
+# code moves sixteen-byte values around and never frees them, so the
+# heap of a native program belongs to the process, which ends right
+# after. The check of the interpreter stays on, because the interpreter
+# releases what it takes.
+#
+# The rule names the entry points of the native runtime that let go of
+# their allocations. It is deliberately not a rule for the whole
+# library: a leak that the native runtime does not cause is still
+# reported, so the check keeps its worth.
+leak:agm_rt_alloc_env
+leak:agm_rt_new_cell
+leak:agm_rt_make_nfunc
+leak:agm_rt_str_new
+leak:agm_rt_getattr
+leak:agm_rt_range
+leak:agm_rt_iter
+leak:agm_rt_list_new
+leak:agm_rt_list_append
+leak:agm_rt_add
+leak:agm_rt_sorted
+leak:agm_rt_call_value
+leak:agm_rt_call_nfunc

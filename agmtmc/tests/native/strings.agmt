@@ -1,0 +1,25 @@
+# The strings and the way they are built.
+a = "hello"
+b = "world"
+print(a + ", " + b)
+print(len(a))
+print(a.upper())
+print(a.startswith("he"))
+print(a.find("ll"))
+print("l" in a)
+print("z" in a)
+
+# The dictionaries.
+d = {"one": 1, "two": 2}
+print(d["one"] + d["two"])
+print(len(d))
+print(sorted(d.keys()))
+print(d.get("three", 0))
+
+# The tuples.
+t = (1, "two", 3.0)
+print(t[0])
+print(len(t))
+
+# The bytes of a string.
+print(a[0])

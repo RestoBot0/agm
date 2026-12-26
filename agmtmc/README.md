@@ -108,9 +108,12 @@ It is worth being clear about the edges:
 * **The contracts are run-time checks, not proofs.** AGMtMC verifies a
   property for every call that happens. It does not discharge a proof
   obligation ahead of time the way a compiler in the style of Rattle does.
-* **The ahead-of-time path embeds bytecode, not machine code.** A native
-  AGMtMC program skips the lexer, the parser and the compiler, and then
-  runs on the same virtual machine. It does not execute native code.
+* **The ahead-of-time path writes machine code.** A native AGMtMC
+  program skips the lexer, the parser and the compiler, and runs as
+  machine code: no bytecode machine takes part in the run. Two features
+  are not in it yet, and it refuses a program that uses them rather than
+  answering differently from the interpreter: the parallel loops, and the
+  statistics of the bytecode machine.
 * **The specialised tier is a dispatch shape, not a compiler.** It folds
   the constant operand of a binary operation into the operation. It does
   not change what the program computes.
@@ -134,7 +137,19 @@ It is worth being clear about the edges:
   once, whether it runs on one thread or on several;
 * every example under `examples/`.
 
+`tests/difftest.py` runs the differential suite: every program under
+`tests/native/` is run by the interpreter and by the native program the
+backend writes, and the two must agree on the output, on the errors and
+on the exit status.
+
+`tests/sanitize.sh` runs the sweep of the sanitizers: the suite is built
+once with the address and the undefined behaviour sanitizer and once
+with the thread sanitizer, and both suites run against each build. The
+plain build is put back at the end.
+
 ```sh
 cd agmtmc
 make && python3 tests/run_tests.py
+python3 tests/difftest.py
+./tests/sanitize.sh
 ```

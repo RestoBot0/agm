@@ -1,0 +1,9 @@
+# A contract may only name the parameters of the function, the variables
+# it captures and, in a postcondition, the value it returns. Any other
+# name is unknown to the contract.
+
+def f(x):
+    requires missing > 0
+    return x
+
+print(f(1))

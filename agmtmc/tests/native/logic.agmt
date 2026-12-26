@@ -1,0 +1,11 @@
+# The truth of the values and the operators of the logic.
+x = 5
+y = 0
+print(bool(x))
+print(bool(y))
+print(not x)
+print(x and y)
+print(x or y)
+print(y and x)
+print(y or x)
+print(None)
