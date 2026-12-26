@@ -1,0 +1,101 @@
+# The loops of the language: the while loop, the two jumps, the loops
+# inside loops and the branches of the for loop.
+
+# The while loop.
+i = 0
+total = 0
+while i < 10:
+    total = total + i
+    i = i + 1
+print(total)
+
+# The break leaves the loop.
+i = 0
+while True:
+    i = i + 1
+    if i == 7:
+        break
+print(i)
+
+# The continue starts the next turn.
+i = 0
+skipped = 0
+while i < 10:
+    i = i + 1
+    if i % 2 == 0:
+        skipped = skipped + 1
+        continue
+print(i)
+print(skipped)
+
+# The loops inside loops.
+pairs = 0
+for a in range(4):
+    for b in range(4):
+        if b == 2:
+            continue
+        if b == 3:
+            break
+        pairs = pairs + 1
+print(pairs)
+
+# The branch of the for loop.
+found = -1
+for x in [3, 5, 7, 9]:
+    if x > 6:
+        found = x
+        break
+else:
+    found = 0
+print(found)
+
+missing = -1
+for x in [1, 2, 3]:
+    if x > 100:
+        missing = x
+        break
+else:
+    missing = 0
+print(missing)
+
+# The loop over the names of a dictionary.
+keys = []
+d = {"a": 1, "b": 2}
+for k in d:
+    keys.append(k)
+print(len(keys))
+
+# The loop over a string.
+letters = []
+for ch in "abc":
+    letters.append(ch)
+print(len(letters))
+
+# The loop over a range with a step.
+total = 0
+for x in range(0, 10, 3):
+    total = total + x
+print(total)
+
+# The loop over a range that counts down.
+total = 0
+for x in range(5, 0, -1):
+    total = total + x
+print(total)
+
+# A loop that builds a list.
+xs = []
+i = 0
+while i < 5:
+    xs.append(i * i)
+    i = i + 1
+print(xs)
+print(len(xs))
+
+# A loop whose body has a conditional in the middle.
+count = 0
+for x in range(10):
+    if x == 5:
+        break
+    count = count + 1
+print(count)

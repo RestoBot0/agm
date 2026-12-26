@@ -1,0 +1,63 @@
+# The names and the scopes: the globals of the module, the names that a
+# function binds and the names that an enclosing function binds.
+
+# A name of the module.
+value = 10
+
+def read_it():
+    return value
+
+print(read_it())
+
+# A function that writes to a name of the module.
+def write_it():
+    global value
+    value = value + 5
+    return value
+
+print(write_it())
+print(value)
+print(read_it())
+
+# A name of the module that a function hides.
+def shadow():
+    value = 100
+    return value
+
+print(shadow())
+print(value)
+
+# A name that an enclosing function binds is shared with the closure.
+def make_counter():
+    count = 0
+    def step():
+        count = count + 1
+        return count
+    return step
+
+counter = make_counter()
+print(counter())
+print(counter())
+print(counter())
+
+# Two closures of the same function do not share their names.
+def make_pair():
+    a = 1
+    b = 2
+    def read_a():
+        return a
+    def read_b():
+        return b
+    return read_a
+
+print(make_pair()())
+
+# A name that was never given a value.
+def missing():
+    return nowhere
+
+print(missing())
+
+# A name of the module that is read before it is given a value.
+print(later)
+later = 1

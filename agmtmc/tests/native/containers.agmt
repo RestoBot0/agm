@@ -1,0 +1,14 @@
+# The containers of the language.
+xs = [1, 2, 3]
+ys = []
+ys.append(4)
+ys.append(5)
+print(xs)
+print(ys)
+print(len(xs))
+print(xs[0])
+print(xs[1] + ys[0])
+d = {"a": 1}
+d["b"] = 2
+print(d["a"] + d["b"])
+print("a" in d)

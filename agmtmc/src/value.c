@@ -41,7 +41,11 @@ AgmValue agm_bool(bool b) { AgmValue v; memset(&v, 0, sizeof(v)); v.t = AGM_BOOL
 AgmValue agm_int(int64_t i) { AgmValue v; memset(&v, 0, sizeof(v)); v.t = AGM_INT; v.u.i = i; return v; }
 AgmValue agm_float(double f) { AgmValue v; memset(&v, 0, sizeof(v)); v.t = AGM_FLOAT; v.u.f = f; return v; }
 AgmValue agm_dual(double val, double g) {
-    AgmValue v; memset(&v, 0, sizeof(v)); v.t = AGM_DUAL; v.u.dual.v = val; v.u.dual.g = g; return v;
+    AgmDual *d = agmt_xmalloc(sizeof(AgmDual));
+    d->rc = 1;
+    d->v = val;
+    d->g = g;
+    AgmValue v; memset(&v, 0, sizeof(v)); v.t = AGM_DUAL; v.u.dual = d; return v;
 }
 
 AgmValue agm_str_take(char *s, size_t n) {
@@ -139,7 +143,7 @@ uint64_t agm_hash(AgmValue v) {
         case AGM_FLOAT: return hash_bytes(&v.u.f, sizeof(v.u.f), 0x9e3779b97f4a7c15ULL);
         case AGM_STR:
         case AGM_BYTES: return hash_bytes(v.u.str->p, v.u.str->len, 0x9e3779b97f4a7c15ULL);
-        case AGM_DUAL: return hash_bytes(&v.u.dual.v, sizeof(v.u.dual.v), 0x9e3779b97f4a7c15ULL);
+        case AGM_DUAL: return hash_bytes(&v.u.dual->v, sizeof(v.u.dual->v), 0x9e3779b97f4a7c15ULL);
         case AGM_NIL: return 0xdeadbeefULL;
         case AGM_FUNC: return (uint64_t)(uintptr_t)v.u.func;
         case AGM_ITER: return (uint64_t)(uintptr_t)v.u.iter;
@@ -264,16 +268,15 @@ void agm_retain(AgmValue v) {
             atomic_fetch_add(&v.u.method->rc, 1);
             agm_retain(*v.u.method->recv);
             break;
-        case AGM_FUNC: {
-            /* The captured cells belong to the closure: they live as long
-             * as the closure does, and they are released when it is
-             * destroyed. A reference to the closure is not a reference to
-             * the cells. */
+        case AGM_FUNC:
+            /* The captured cells and the default values belong to the
+             * closure: they live as long as the closure does, and they
+             * are released when it is destroyed. A reference to the
+             * closure is not a reference to them. */
             atomic_fetch_add(&v.u.func->rc, 1);
-            for (int i = 0; i < v.u.func->ndefaults; i++) agm_retain(v.u.func->defaults[i]);
             break;
-        }
         case AGM_ITER: atomic_fetch_add(&v.u.iter->rc, 1); break;
+        case AGM_DUAL: atomic_fetch_add(&v.u.dual->rc, 1); break;
         default: break;
     }
 }
@@ -316,6 +319,9 @@ void agm_release(AgmValue v) {
             break;
         case AGM_DICT:
             if (atomic_fetch_sub(&v.u.dict->rc, 1) == 1) { dict_free(v.u.dict->table); free(v.u.dict); }
+            break;
+        case AGM_DUAL:
+            if (atomic_fetch_sub(&v.u.dual->rc, 1) == 1) free(v.u.dual);
             break;
         case AGM_METHOD:
             if (atomic_fetch_sub(&v.u.method->rc, 1) == 1) {
@@ -399,6 +405,7 @@ const char *agm_typename(AgmValue v) {
         case AGM_MODULE: return "module";
         case AGM_NATIVE: return "builtin";
         case AGM_METHOD: return "method";
+        case AGM_NFUNC: return "function";
     }
     return "object";
 }
@@ -422,7 +429,7 @@ double agm_as_double(AgmValue v) {
         case AGM_INT: return (double)v.u.i;
         case AGM_FLOAT: return v.u.f;
         case AGM_BOOL: return v.u.i ? 1.0 : 0.0;
-        case AGM_DUAL: return v.u.dual.v;
+        case AGM_DUAL: return v.u.dual->v;
         default: return 0.0;
     }
 }
@@ -432,7 +439,7 @@ int64_t agm_as_int(AgmValue v) {
         case AGM_INT: return v.u.i;
         case AGM_FLOAT: return (int64_t)v.u.f;
         case AGM_BOOL: return v.u.i;
-        case AGM_DUAL: return (int64_t)v.u.dual.v;
+        case AGM_DUAL: return (int64_t)v.u.dual->v;
         default: return 0;
     }
 }
@@ -449,7 +456,7 @@ bool agm_identical(AgmValue a, AgmValue b) {
         case AGM_BOOL: return a.u.i == b.u.i;
         case AGM_INT: return a.u.i == b.u.i;
         case AGM_FLOAT: return a.u.f == b.u.f;
-        case AGM_DUAL: return a.u.dual.v == b.u.dual.v && a.u.dual.g == b.u.dual.g;
+        case AGM_DUAL: return a.u.dual->v == b.u.dual->v && a.u.dual->g == b.u.dual->g;
         case AGM_STR: case AGM_BYTES:
             return a.u.str == b.u.str ||
                    (a.u.str->len == b.u.str->len &&
@@ -458,6 +465,7 @@ bool agm_identical(AgmValue a, AgmValue b) {
         case AGM_TUPLE: return a.u.tuple == b.u.tuple;
         case AGM_DICT: return a.u.dict == b.u.dict;
         case AGM_FUNC: return a.u.func == b.u.func;
+        case AGM_NFUNC: return a.u.i == b.u.i;
         case AGM_ITER: return a.u.iter == b.u.iter;
         case AGM_MODULE: return a.u.mod == b.u.mod;
         case AGM_NATIVE: return a.u.native == b.u.native;
@@ -493,7 +501,7 @@ bool agm_equals(AgmValue a, AgmValue b) {
             return true;
         }
         case AGM_DICT: return a.u.dict->table == b.u.dict->table;
-        case AGM_DUAL: return a.u.dual.v == b.u.dual.v;
+        case AGM_DUAL: return a.u.dual->v == b.u.dual->v && a.u.dual->g == b.u.dual->g;
         case AGM_FUNC: return a.u.func == b.u.func;
         case AGM_NATIVE: return a.u.native == b.u.native;
         case AGM_METHOD: return a.u.method == b.u.method;
@@ -562,7 +570,7 @@ char *agm_format(AgmValue v) {
             return out;
         }
         case AGM_BYTES: return agmt_xstrdup("<bytes>");
-        case AGM_DUAL: snprintf(buf, sizeof(buf), "dual(%g, %g)", v.u.dual.v, v.u.dual.g); return agmt_xstrdup(buf);
+        case AGM_DUAL: snprintf(buf, sizeof(buf), "dual(%g, %g)", v.u.dual->v, v.u.dual->g); return agmt_xstrdup(buf);
         default: break;
     }
     size_t cap = 64, len = 0;

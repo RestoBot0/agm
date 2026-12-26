@@ -21,7 +21,7 @@ static bool num_arg(AgmCtx *ctx, AgmValue *args, int n, double *out) {
  * (Pillar II: the backward fiber is lifted through the same operation). */
 static AgmValue math_result(AgmValue arg, double value, double deriv) {
     if (arg.t == AGM_DUAL) {
-        return agm_dual(value, deriv * arg.u.dual.g);
+        return agm_dual(value, deriv * arg.u.dual->g);
     }
     return agm_float(value);
 }
@@ -165,7 +165,7 @@ AgmValue agm_agm_grad(AgmCtx *ctx, AgmValue *args, int n) {
         AgmValue g = agm_grad_call(ctx, fn, dargs, m, &ok);
         if (!ok) return agm_nil();
         double grad = 0.0;
-        if (g.t == AGM_DUAL) grad = g.u.dual.g;
+        if (g.t == AGM_DUAL) grad = g.u.dual->g;
         else if (g.t == AGM_FLOAT || g.t == AGM_INT) grad = 0.0;
         agm_release(g);
         agm_list_append(out, agm_float(grad));

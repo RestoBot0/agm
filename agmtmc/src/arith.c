@@ -26,8 +26,8 @@ static bool str_concat(AgmValue a, AgmValue b, AgmValue *out) {
 bool agm_add(AgmValue a, AgmValue b, AgmValue *out) {
     if (is_dual(a) || is_dual(b)) {
         double av = agm_as_double(a), bv = agm_as_double(b);
-        double ag = is_dual(a) ? a.u.dual.g : 0.0;
-        double bg = is_dual(b) ? b.u.dual.g : 0.0;
+        double ag = is_dual(a) ? a.u.dual->g : 0.0;
+        double bg = is_dual(b) ? b.u.dual->g : 0.0;
         *out = agm_dual(av + bv, ag + bg);
         return true;
     }
@@ -60,8 +60,8 @@ bool agm_add(AgmValue a, AgmValue b, AgmValue *out) {
 bool agm_sub(AgmValue a, AgmValue b, AgmValue *out) {
     if (is_dual(a) || is_dual(b)) {
         double av = agm_as_double(a), bv = agm_as_double(b);
-        double ag = is_dual(a) ? a.u.dual.g : 0.0;
-        double bg = is_dual(b) ? b.u.dual.g : 0.0;
+        double ag = is_dual(a) ? a.u.dual->g : 0.0;
+        double bg = is_dual(b) ? b.u.dual->g : 0.0;
         *out = agm_dual(av - bv, ag - bg);
         return true;
     }
@@ -118,8 +118,8 @@ bool agm_mul(AgmValue a, AgmValue b, AgmValue *out) {
     }
     if (is_dual(a) || is_dual(b)) {
         double av = agm_as_double(a), bv = agm_as_double(b);
-        double ag = is_dual(a) ? a.u.dual.g : 0.0;
-        double bg = is_dual(b) ? b.u.dual.g : 0.0;
+        double ag = is_dual(a) ? a.u.dual->g : 0.0;
+        double bg = is_dual(b) ? b.u.dual->g : 0.0;
         *out = agm_dual(av * bv, ag * bv + av * bg);
         return true;
     }
@@ -144,8 +144,8 @@ bool agm_mul(AgmValue a, AgmValue b, AgmValue *out) {
 bool agm_div(AgmValue a, AgmValue b, AgmValue *out) {
     if (is_dual(a) || is_dual(b)) {
         double av = agm_as_double(a), bv = agm_as_double(b);
-        double ag = is_dual(a) ? a.u.dual.g : 0.0;
-        double bg = is_dual(b) ? b.u.dual.g : 0.0;
+        double ag = is_dual(a) ? a.u.dual->g : 0.0;
+        double bg = is_dual(b) ? b.u.dual->g : 0.0;
         if (bv == 0.0) { fprintf(stderr, "agmtmc: division by zero\n"); return false; }
         *out = agm_dual(av / bv, (ag * bv - av * bg) / (bv * bv));
         return true;
@@ -164,8 +164,8 @@ bool agm_div(AgmValue a, AgmValue b, AgmValue *out) {
 bool agm_floordiv(AgmValue a, AgmValue b, AgmValue *out) {
     if (is_dual(a) || is_dual(b)) {
         double av = agm_as_double(a), bv = agm_as_double(b);
-        double ag = is_dual(a) ? a.u.dual.g : 0.0;
-        double bg = is_dual(b) ? b.u.dual.g : 0.0;
+        double ag = is_dual(a) ? a.u.dual->g : 0.0;
+        double bg = is_dual(b) ? b.u.dual->g : 0.0;
         if (bv == 0.0) { fprintf(stderr, "agmtmc: division by zero\n"); return false; }
         *out = agm_dual(floor(av / bv), (ag * bv - av * bg) / (bv * bv));
         return true;
@@ -190,7 +190,7 @@ bool agm_floordiv(AgmValue a, AgmValue b, AgmValue *out) {
 bool agm_mod(AgmValue a, AgmValue b, AgmValue *out) {
     if (is_dual(a) || is_dual(b)) {
         double av = agm_as_double(a), bv = agm_as_double(b);
-        double ag = is_dual(a) ? a.u.dual.g : 0.0;
+        double ag = is_dual(a) ? a.u.dual->g : 0.0;
         *out = agm_dual(fmod(av, bv), ag);
         return true;
     }
@@ -216,8 +216,8 @@ bool agm_mod(AgmValue a, AgmValue b, AgmValue *out) {
 bool agm_pow(AgmValue a, AgmValue b, AgmValue *out) {
     if (is_dual(a) || is_dual(b)) {
         double av = agm_as_double(a), bv = agm_as_double(b);
-        double ag = is_dual(a) ? a.u.dual.g : 0.0;
-        double bg = is_dual(b) ? b.u.dual.g : 0.0;
+        double ag = is_dual(a) ? a.u.dual->g : 0.0;
+        double bg = is_dual(b) ? b.u.dual->g : 0.0;
         /* d/dx (x^y) with y constant, or (x^y)' with x constant (chain rule) */
         double val = pow(av, bv);
         double d = (bv == 0.0) ? 0.0 : bv * pow(av, bv - 1.0);
@@ -260,7 +260,7 @@ bool agm_pow(AgmValue a, AgmValue b, AgmValue *out) {
 
 bool agm_neg(AgmValue a, AgmValue *out) {
     if (is_dual(a)) {
-        *out = agm_dual(-a.u.dual.v, -a.u.dual.g);
+        *out = agm_dual(-a.u.dual->v, -a.u.dual->g);
         return true;
     }
     if (a.t == AGM_INT) {

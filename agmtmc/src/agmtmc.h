@@ -34,6 +34,7 @@ typedef enum {
     AGM_MODULE,
     AGM_NATIVE, /* C function pointer exposed to scripts */
     AGM_METHOD, /* bound builtin method */
+    AGM_NFUNC,  /* a function of the program, in the native backend */
 } AgmType;
 
 typedef struct AgmValue AgmValue;
@@ -45,6 +46,7 @@ typedef struct AgmStr AgmStr;
 typedef struct AgmList AgmList;
 typedef struct AgmTuple AgmTuple;
 typedef struct AgmDictObj AgmDictObj;
+typedef struct AgmDual AgmDual;
 
 typedef AgmValue (*AgmNativeFn)(AgmCtx *ctx, AgmValue *args, int nargs);
 
@@ -62,8 +64,20 @@ struct AgmList { atomic_size_t rc; size_t len, cap; AgmValue *items; };
 struct AgmTuple { atomic_size_t rc; size_t len; AgmValue *items; };
 struct AgmDictObj { atomic_size_t rc; void *table; };
 
+/* A dual number: a value and the derivative that was accumulated for it.
+ * It lives on the heap, so that a value stays small enough to sit in a
+ * single register of the native backend. */
+typedef struct AgmDual {
+    atomic_size_t rc;
+    double v, g;
+} AgmDual;
+
+/* The layout of a value is chosen by the native backend: the payload
+ * comes first, so that a float payload sits at offset zero and can be
+ * used by the floating-point instructions directly, and the tag follows
+ * at offset eight. A value is therefore sixteen bytes, and one of them
+ * fits in a single vector register. */
 struct AgmValue {
-    AgmType t;
     union {
         int64_t i;
         double f;
@@ -71,15 +85,14 @@ struct AgmValue {
         AgmList *list;
         AgmTuple *tuple;
         AgmDictObj *dict;
-        struct {
-            double v, g;
-        } dual;
+        AgmDual *dual;
         AgmFunc *func;
         AgmIter *iter;
         AgmModule *mod;
         AgmNativeFn native;
         AgmMethod *method;
     } u;
+    AgmType t;
 };
 
 /* ------------------------------------------------------------------- AST */

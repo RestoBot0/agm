@@ -8,15 +8,17 @@ tier does, what they guarantee, and what they cost.
 
 ```
 source  --lex-->  tokens  --parse-->  syntax tree  --compile-->  bytecode
-                                                                  |
-                                            +---------------------+---------------------+
-                                            |                                           |
-                                    bytecode machine                            native program
+                                          |
+                          +---------------+---------------+
+                          |                               |
+                  bytecode machine                    machine code
 ```
 
-The front end - the lexer, the parser and the compiler - is the same in
-both cases. It runs once, ahead of time for a native program, and at
-start-up for an interpreted one.
+The front end - the lexer and the parser - is the same in both cases. It
+runs once, ahead of time for a native program, and at start-up for an
+interpreted one. The compiler is not: the bytecode compiler writes
+instructions for the machine, and the native backend writes machine
+code.
 
 ```sh
 agmtmc run  program.agmt              # interpret
@@ -110,37 +112,42 @@ are never applied twice at once.
 
 ## 4. Ahead-of-time compilation
 
-`agmtmc build` compiles the program to bytecode once and writes the
-bytecode into a C translation unit:
+`agmtmc build` compiles the program to machine code and writes an
+executable:
 
 ```sh
 agmtmc build program.agmt -o program
 ```
 
-The generated file holds the compiled module - the instructions, the
-constant pool, the name pools and the contracts - as a byte array, and
-links it against the AGMtMC runtime. The runtime rebuilds the module from
-that array and runs it.
+The native backend turns the syntax tree into x86-64 code. Nothing of
+the bytecode machine takes part in the run: the program is machine code
+from the first instruction to the last. It links against the runtime
+library `lib/libagmtmc_rt.so`, which the operating system loads for it,
+and that library holds the services both tiers share - the values, the
+arithmetic, the collections, the contracts and the builtins.
 
-What this buys is exactly what an ahead-of-time step can buy for a
-bytecode language:
+What this buys:
 
 * the lexer, the parser and the compiler never run again;
 * the program is one file that starts without reading or parsing
   anything;
-* the contracts travel as trees, so the native program does not need the
-  parser at all.
+* the code is machine code, so it runs at the speed of the machine
+  rather than at the speed of an interpreter.
 
-What it does not buy: the program still executes on the same virtual
-machine. AGMtMC does not generate native code for the body of a function.
-
-The runtime is linked from `lib/libagmtmc_rt.a` when that archive has
-been built with `make runtime`, and compiled from source when it has
-not. The program that comes out is the same either way.
+The values keep the layout they have in the interpreter - a payload and
+a tag, sixteen bytes in all - so the two tiers share every runtime
+service and the numbers they compute are the same numbers.
 
 The native program and the interpreted program have the same behaviour:
 the same output, the same error messages and the same exit status. The
-test suite checks this on every run.
+differential suite under `tests/native/` checks this on every run, one
+program at a time, comparing the output, the errors and the status.
+
+Two things the native backend does not carry yet, and says so when it
+meets them: the parallel loops, and the statistics of the bytecode
+machine. A program that uses either is refused at build time with a
+message that names the feature, rather than built into something that
+would answer differently from the interpreter.
 
 ## 5. Memory
 

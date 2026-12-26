@@ -1,0 +1,9 @@
+# A precondition that does not hold stops the program, at the line of
+# the call that broke it.
+
+def half(x):
+    requires x > 0
+    return x // 2
+
+print(half(10))
+print(half(-4))

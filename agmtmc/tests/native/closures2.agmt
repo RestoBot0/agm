@@ -1,0 +1,102 @@
+# The harder shapes of the closures: the chains of them, the loops they
+# live in, and the names they hide.
+
+# A chain of three closures: the innermost sees the name of the outermost.
+def outer():
+    a = 1
+    def middle():
+        b = 10
+        def inner():
+            return a + b
+        return inner
+    return middle
+
+print(outer()()())
+
+# A closure that lives in a loop and keeps its own name.
+def make_list():
+    out = []
+    for i in range(3):
+        def take(j):
+            return i + j
+        out.append(take)
+    return out
+
+fn_list = make_list()
+print(fn_list[0](100))
+print(fn_list[1](100))
+print(fn_list[2](100))
+
+# A closure that writes to a name of the function that made it.
+def make_adder():
+    total = 0
+    def add(v):
+        total = total + v
+        return total
+    return add
+
+acc = make_adder()
+print(acc(1))
+print(acc(2))
+print(acc(3))
+
+# A name of the function hides the name of the module.
+def helper(v):
+    return v + 1
+
+def outer_hidden(v):
+    def helper(w):
+        return w + 100
+    return helper(v)
+
+print(helper(1))
+print(outer_hidden(1))
+
+# A closure over a name of the module.
+shared = 5
+def read_shared():
+    return shared
+
+def write_shared():
+    global shared
+    shared = shared + 1
+    return shared
+
+print(read_shared())
+print(write_shared())
+print(read_shared())
+print(shared)
+
+# A function that takes a function and gives it back.
+def keep(f):
+    return f
+
+def twice(f):
+    def inner(x):
+        return f(f(x))
+    return inner
+
+print(keep(twice)(3))
+
+# A closure with a default argument.
+def with_default(n, extra=5):
+    def inner(v):
+        return v + n + extra
+    return inner
+
+print(with_default(1)(10))
+print(with_default(1, 2)(10))
+
+# A recursive function of the module.
+def fact(n):
+    if n <= 1:
+        return 1
+    return n * fact(n - 1)
+
+print(fact(6))
+
+# A function that returns itself.
+def pick():
+    return pick
+
+print(pick()()())

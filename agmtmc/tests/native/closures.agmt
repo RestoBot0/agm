@@ -1,0 +1,45 @@
+# The closures and the names they capture.
+def make_counter():
+    n = 0
+    def bump():
+        n = n + 1
+        return n
+    return bump
+
+c = make_counter()
+print(c())
+print(c())
+print(c())
+
+# A function that takes a function.
+def twice(f, x):
+    return f(f(x))
+
+def add_one(v):
+    return v + 1
+
+print(twice(add_one, 10))
+
+# A function stored in a name and called through it.
+g = add_one
+print(g(41))
+
+# A function that returns a function.
+def adder(n):
+    def add(v):
+        return v + n
+    return add
+
+add5 = adder(5)
+print(add5(10))
+
+# The names of the module.
+counter = 0
+def bump_global():
+    global counter
+    counter = counter + 1
+    return counter
+
+print(bump_global())
+print(bump_global())
+print(counter)
