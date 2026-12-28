@@ -1,0 +1,13 @@
+# The arithmetic and the comparison of a local that holds None refuse,
+# the way the interpreter refuses them.
+#
+# The local is assigned a whole number in a branch that does not run,
+# so on the path that reads it it holds None. The native tier reads the
+# whole value and hands it to the runtime, which refuses the None.
+
+def arith_none(n):
+    if n > 0:
+        x = 10
+    return x + 1
+
+print(arith_none(0))

@@ -1,0 +1,9 @@
+# A name of the module that has not been assigned is not defined: the
+# program stops when it reads it, the way the interpreter stops.
+
+def read_it():
+    return g + 1
+
+print(read_it())
+
+g = 5

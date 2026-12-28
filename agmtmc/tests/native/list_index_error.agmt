@@ -1,0 +1,9 @@
+# An index that is outside the list.
+#
+# The native code reads the item of a list itself when it knows what
+# the list holds. The index is checked against the count of the items,
+# and the program stops the way the interpreter stops: the path of the
+# program and the reason.
+
+items = [1.5, 2.5, 3.5]
+print(items[3])

@@ -1,0 +1,48 @@
+# The sides of an operation are read from the left to the right.
+#
+# The program reads the first side before it reads the second one, and
+# the value of the first side is the value it had then: a call that
+# changes a name of the module does not change the side that was read
+# before it. The native code reads the numbers where they lie, so the
+# value of a name of the module must be kept before the other side is
+# read.
+
+x = 1
+y = 10.0
+
+def bump():
+    global x
+    global y
+    x = 2
+    y = 20.0
+    return 3
+
+# The value of x is the one it had before the call.
+print(x + bump())
+print(x * bump())
+print(x - bump())
+print(x / bump())
+
+# The same with a double.
+print(y + bump())
+
+# The value of x is the one it had before the call, in a comparison.
+print(x < bump())
+print(x == bump())
+
+# The call comes first: then the name has the new value.
+print(bump() + x)
+print(bump() + y)
+
+# A name of the module and a name of the module.
+print(x + x)
+print(y + y)
+
+# The two sides of an operation that both call something.
+def twice():
+    global x
+    x = x + 1
+    return x
+
+print(twice() + twice())
+print(x)

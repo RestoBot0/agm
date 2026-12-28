@@ -294,6 +294,13 @@ void x64_mov_r32_imm32(X64Asm *a, int dst, uint32_t imm) {
     x64_u32(a, imm);
 }
 
+void x64_mov_r64_imm32(X64Asm *a, int dst, int32_t imm) {
+    rex(a, 1, 0, 0, dst);
+    x64_u8(a, 0xc7);
+    modrm_reg(a, 3, 0, dst);
+    x64_u32(a, (uint32_t)imm);
+}
+
 void x64_mov_r64_mem(X64Asm *a, int dst, int base, int32_t disp) {
     rex(a, 1, dst, 0, base);
     x64_u8(a, 0x8b);
@@ -383,6 +390,24 @@ void x64_movsd_mem_xmm(X64Asm *a, int base, int32_t disp, int src) {
     modrm_mem(a, src, base, disp);
 }
 
+void x64_movsd_xmm_xmm(X64Asm *a, int dst, int src) {
+    x64_u8(a, 0xf2);
+    rex(a, 0, dst, 0, src);
+    x64_u8(a, 0x0f);
+    x64_u8(a, 0x10);
+    modrm_reg(a, 3, dst, src);
+}
+
+/* The double that lies at the place of a name of the program. */
+void x64_movsd_xmm_rip_symbol(X64Asm *a, int dst, const char *sym) {
+    x64_u8(a, 0xf2);
+    rex(a, 0, dst, 0, 0);
+    x64_u8(a, 0x0f);
+    x64_u8(a, 0x10);
+    modrm_rip(a, dst, 0);
+    x64_fixup_symbol(a, x64_here(a) - 4, sym, 0);
+}
+
 /* ---------------------------------------------------------- arithmetic */
 
 static void alu_r64(X64Asm *a, int op, int dst, int src) {
@@ -404,11 +429,40 @@ void x64_imul_r64(X64Asm *a, int dst, int src) {
     modrm_reg(a, 3, dst, src);
 }
 
+/* The multiplication of a register by a number written in the
+ * instruction. */
+void x64_imul_r64_imm32(X64Asm *a, int dst, int32_t imm) {
+    rex(a, 1, dst, 0, dst);
+    x64_u8(a, 0x69);
+    modrm_reg(a, 3, dst, dst);
+    x64_u32(a, (uint32_t)imm);
+}
+
 void x64_cmp_r64(X64Asm *a, int dst, int src) {
     rex(a, 1, src, 0, dst);
     x64_u8(a, 0x39);
     modrm_reg(a, 3, src, dst);
 }
+
+/* The arithmetic of a register and a number written in the instruction.
+ * A small number travels in a byte, a larger one in four bytes; the
+ * sign of the byte is carried into the sixty-four bits. */
+static void alu_r64_imm(X64Asm *a, int op, int dst, int32_t imm) {
+    rex(a, 1, 0, 0, dst);
+    if (imm >= -128 && imm <= 127) {
+        x64_u8(a, 0x83);
+        modrm_reg(a, 3, op, dst);
+        x64_u8(a, (uint8_t)(int8_t)imm);
+    } else {
+        x64_u8(a, 0x81);
+        modrm_reg(a, 3, op, dst);
+        x64_u32(a, (uint32_t)imm);
+    }
+}
+
+void x64_cmp_r64_imm32(X64Asm *a, int dst, int32_t imm) { alu_r64_imm(a, 7, dst, imm); }
+void x64_add_r64_imm32(X64Asm *a, int dst, int32_t imm) { alu_r64_imm(a, 0, dst, imm); }
+void x64_sub_r64_imm32(X64Asm *a, int dst, int32_t imm) { alu_r64_imm(a, 5, dst, imm); }
 
 void x64_idiv_r64(X64Asm *a, int reg) {
     rex(a, 1, 0, 0, reg);
@@ -453,6 +507,14 @@ void x64_ucomisd(X64Asm *a, int dst, int src) {
     rex(a, 0, dst, 0, src);
     x64_u8(a, 0x0f);
     x64_u8(a, 0x2e);
+    modrm_reg(a, 3, dst, src);
+}
+
+void x64_xorpd(X64Asm *a, int dst, int src) {
+    x64_u8(a, 0x66);
+    rex(a, 0, dst, 0, src);
+    x64_u8(a, 0x0f);
+    x64_u8(a, 0x57);
     modrm_reg(a, 3, dst, src);
 }
 

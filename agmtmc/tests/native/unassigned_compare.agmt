@@ -1,0 +1,9 @@
+# The comparison of a local that holds None refuses, the way the
+# interpreter refuses it.
+
+def compare_none(n):
+    if n > 0:
+        x = 10
+    return x < 5
+
+print(compare_none(0))

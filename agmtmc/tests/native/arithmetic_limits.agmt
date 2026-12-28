@@ -1,0 +1,27 @@
+# The arithmetic of the machine must refuse what the runtime refuses:
+# a division by zero and an addition that overflows.
+
+def divide_by_zero():
+    x = 1
+    y = 0
+    return x / y
+
+def divide_by_zero_float():
+    x = 1.0
+    y = 0.0
+    return x / y
+
+def overflow():
+    x = 9223372036854775807
+    return x + 1
+
+def underflow():
+    x = -9223372036854775807 - 1
+    return x - 1
+
+def multiply_overflow():
+    x = 4000000000000000000
+    return x * x
+
+print("before")
+print(divide_by_zero())
