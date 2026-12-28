@@ -121,6 +121,9 @@ void x64_mov_r64_r64(X64Asm *a, int dst, int src);
 void x64_mov_r32_r32(X64Asm *a, int dst, int src);
 void x64_mov_r64_imm64(X64Asm *a, int dst, uint64_t imm);
 void x64_mov_r32_imm32(X64Asm *a, int dst, uint32_t imm);
+/* A whole number that fits in thirty-two bits: the sign is carried
+ * into the sixty-four bits of the register. */
+void x64_mov_r64_imm32(X64Asm *a, int dst, int32_t imm);
 void x64_mov_r64_mem(X64Asm *a, int dst, int base, int32_t disp);
 void x64_mov_mem_r64(X64Asm *a, int base, int32_t disp, int src);
 void x64_mov_r64_rip(X64Asm *a, int dst, int32_t disp); /* mov dst, [rip+disp32] */
@@ -135,11 +138,16 @@ void x64_movq_xmm_xmm(X64Asm *a, int dst, int src);
 void x64_pextrd_r32_xmm(X64Asm *a, int dst, int src, int index);
 void x64_movsd_xmm_mem(X64Asm *a, int dst, int base, int32_t disp);
 void x64_movsd_mem_xmm(X64Asm *a, int base, int32_t disp, int src);
+/* The double of one vector register into another. */
+void x64_movsd_xmm_xmm(X64Asm *a, int dst, int src);
+/* The double that lies at the place of a name of the program. */
+void x64_movsd_xmm_rip_symbol(X64Asm *a, int dst, const char *sym);
 
 /* ---------------------------------------------------------- arithmetic */
 void x64_add_r64(X64Asm *a, int dst, int src);
 void x64_sub_r64(X64Asm *a, int dst, int src);
 void x64_imul_r64(X64Asm *a, int dst, int src);
+void x64_imul_r64_imm32(X64Asm *a, int dst, int32_t imm);
 void x64_and_r64(X64Asm *a, int dst, int src);
 void x64_or_r64(X64Asm *a, int dst, int src);
 void x64_xor_r64(X64Asm *a, int dst, int src);
@@ -147,6 +155,10 @@ void x64_xor_r64(X64Asm *a, int dst, int src);
  * conditions read as they do in the assembler, so that the carry set
  * means dst is below src. */
 void x64_cmp_r64(X64Asm *a, int dst, int src);
+/* The same, against a number that is written in the instruction. */
+void x64_cmp_r64_imm32(X64Asm *a, int dst, int32_t imm);
+void x64_add_r64_imm32(X64Asm *a, int dst, int32_t imm);
+void x64_sub_r64_imm32(X64Asm *a, int dst, int32_t imm);
 void x64_idiv_r64(X64Asm *a, int reg);   /* idiv reg: rax / reg */
 void x64_neg_r64(X64Asm *a, int reg);    /* neg reg */
 void x64_mov_m64_imm32(X64Asm *a, int base, int32_t disp, uint32_t imm);
@@ -159,6 +171,8 @@ void x64_mulsd(X64Asm *a, int dst, int src);
 void x64_divsd(X64Asm *a, int dst, int src);
 /* The flags of dst against src: the difference is dst - src. */
 void x64_ucomisd(X64Asm *a, int dst, int src);
+/* The exclusive or of two vector registers: dst = dst ^ src. */
+void x64_xorpd(X64Asm *a, int dst, int src);
 void x64_cvtsi2sd(X64Asm *a, int dst, int src);
 void x64_cvttsd2si(X64Asm *a, int dst, int src);
 /* The condition sets the lowest byte of the register; the rest of it
