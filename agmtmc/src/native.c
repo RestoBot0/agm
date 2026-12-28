@@ -207,6 +207,9 @@ typedef struct {
     int cell;      /* the slot holds the address of a cell */
     int param;     /* the index of the parameter, or -1 */
     int def;        /* the function the name holds, or -1 */
+    int need_init; /* the local may be read before an assignment: it is
+                   * set to None when the function starts, the way the
+                   * interpreter sets every local */
 } NLocal;
 
 /* A name the function captures from an enclosing one. */
@@ -320,6 +323,9 @@ typedef struct {
 
     int tmp_used;         /* the temporaries of the statement being written */
     int max_tmp;
+
+    int cur_line;         /* the line of the expression being written, for
+                           * the failures the emitted code reports */
 
     char err[512];
     int failed;
@@ -1614,6 +1620,10 @@ static bool expr_may_call(Node *n) {
     }
 }
 
+/* Stops the program when a name of the module has not been assigned
+ * yet. It is defined further down, where the globals are written. */
+static void emit_global_bound_guard(NComp *nc, int gi, int line);
+
 /* Keeps the value of a name of the module.
  *
  * The value of the name is read now and put in a slot of its own, so
@@ -1621,6 +1631,7 @@ static bool expr_may_call(Node *n) {
  * read. The name may be changed by that other side. */
 static void snapshot_global(NComp *nc, NumPlace *p) {
     if (p->gidx < 0) return;
+    emit_global_bound_guard(nc, p->gidx, nc->cur_line);
     int s = alloc_temp(nc);
     int off = temp_off(nc, s);
     x64_lea_r64_rip_symbol(nc->code, X64_R10, nc->gnames[p->gidx]);
@@ -1659,6 +1670,7 @@ static void load_num(NComp *nc, NumPlace *p, int dst, int scratch) {
         return;
     }
     if (p->gidx >= 0) {
+        emit_global_bound_guard(nc, p->gidx, nc->cur_line);
         x64_lea_r64_rip_symbol(nc->code, scratch, nc->gnames[p->gidx]);
         if (p->kind == TY_INT) x64_mov_r64_mem(nc->code, dst, scratch, 0);
         else x64_movsd_xmm_mem(nc->code, dst, scratch, 0);
@@ -1796,6 +1808,32 @@ static void emit_global_address(NComp *nc, const char *name) {
     x64_lea_r64_rip_symbol(nc->code, X64_RAX, name);
 }
 
+/* The name that holds the bound flag of every name of the module.
+ *
+ * A name of the module is not defined until the program assigns it, the
+ * way the interpreter reports it. The flag of every name is one slot of
+ * the data; the slot is zero until an assignment sets it. */
+static const char *GBIND_SYM = "agmt.gbound";
+
+/* Stops the program when the name of the module has not been assigned
+ * yet, the way the interpreter stops. The failure names the line the
+ * read was written at.
+ *
+ * The check uses registers the arithmetic does not hold its operands
+ * in: the value of a name that was already read stays where it is. */
+static void emit_global_bound_guard(NComp *nc, int gi, int line) {
+    int bad = x64_label(nc->code);
+    int after = x64_label(nc->code);
+    x64_lea_r64_rip_symbol(nc->code, X64_RSI, GBIND_SYM);
+    x64_mov_r64_mem(nc->code, X64_R8, X64_RSI, gi * 8);
+    x64_test_r64(nc->code, X64_R8, X64_R8);
+    x64_jcc(nc->code, X64_E, bad);
+    x64_jmp(nc->code, after);
+    x64_bind(nc->code, bad);
+    emit_fail_at(nc, line, "name '%s' is not defined", nc->gnames[gi]);
+    x64_bind(nc->code, after);
+}
+
 /* Loads a value out of a cell. The cell holds a whole value.
  *
  * The address of the cell is kept aside: the register that holds it
@@ -1845,18 +1883,22 @@ static bool emit_load_name(NComp *nc, const char *name, Loc *out) {
                 out->slot = emit_cell_load(nc, X64_RAX);
                 return true;
             }
-            if (l->type == TY_INT || l->type == TY_BOOL) {
+            if (!l->need_init && (l->type == TY_INT || l->type == TY_BOOL)) {
                 x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, l->offset);
                 out->kind = LOC_INT;
                 out->reg = X64_RAX;
                 return true;
             }
-            if (l->type == TY_FLOAT) {
+            if (!l->need_init && l->type == TY_FLOAT) {
                 x64_movsd_xmm_mem(nc->code, X64_XMM0, X64_RBP, l->offset);
                 out->kind = LOC_FLOAT;
                 out->reg = X64_XMM0;
                 return true;
             }
+            /* A local that may be read before it is assigned holds a
+             * whole value: the whole value is read, so that the None it
+             * holds before the assignment is the None the interpreter
+             * gives. */
             int s = alloc_temp(nc);
             int off = temp_off(nc, s);
             x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, l->offset);
@@ -1875,6 +1917,10 @@ static bool emit_load_name(NComp *nc, const char *name, Loc *out) {
     }
     if (global_find(nc, name) >= 0) {
         int gi = global_find(nc, name);
+        /* A name of the module that has not been assigned is not
+         * defined: the program stops when it reads it, the way the
+         * interpreter stops. */
+        emit_global_bound_guard(nc, gi, nc->cur_line);
         NType gt = nc->gtypes[gi];
         /* A name of the module that holds a number is read as a number:
          * the payload of the name is the number itself. */
@@ -2203,10 +2249,28 @@ static void emit_call_range(NComp *nc, Node *call, Loc *out) {
 
 /* ------------------------------------------------------------- arithmetic */
 
+/* True when the expression is a name that may be read before it is
+ * assigned.
+ *
+ * Such a name holds a whole value: before the assignment it holds None,
+ * and the arithmetic and the comparison of the number it holds have to
+ * go through the runtime, which refuses the None. The places that read
+ * the number where it lies are left to the names that are assigned
+ * before they are read. */
+static bool operand_need_init(NComp *nc, Node *n) {
+    if (!n || n->kind != N_NAME || !n->name) return false;
+    int li = -1;
+    int fi = resolve_local(nc->cur, n->name, &li);
+    if (fi < 0 || nc->funcs[fi] != nc->cur) return false;
+    return nc->cur->locals[li].need_init;
+}
+
 /* The arithmetic of two numbers, when the compiler knows the types. */
 static bool emit_numeric_binop(NComp *nc, Node *n, NType ta, NType tb, Loc *out) {
     int op = n->op;
     if (op == 7) return false;                 /* the power is always general */
+    if (operand_need_init(nc, n->a) || operand_need_init(nc, n->b))
+        return false;                          /* the runtime checks the value */
     if (ta == TY_INT && tb == TY_INT) {
         /* The two operands are read where they lie. The registers the
          * compiler uses for plain numbers are few, so the places are
@@ -2431,6 +2495,8 @@ static void emit_general_binop(NComp *nc, Node *n, Loc *out) {
 static bool emit_compare_flags(NComp *nc, Node *n, NType ta, NType tb, int *cc) {
     int op = n->op;
     if (op > 5) return false;
+    if (operand_need_init(nc, n->a) || operand_need_init(nc, n->b))
+        return false;                          /* the runtime checks the value */
     bool a_int = (ta == TY_INT), b_int = (tb == TY_INT);
     bool a_num = (ta == TY_INT || ta == TY_FLOAT);
     bool b_num = (tb == TY_INT || tb == TY_FLOAT);
@@ -2497,6 +2563,8 @@ static bool emit_compare_flags(NComp *nc, Node *n, NType ta, NType tb, int *cc) 
 static bool emit_numeric_compare(NComp *nc, Node *n, NType ta, NType tb, Loc *out) {
     int op = n->op;
     if (op > 5) return false;
+    if (operand_need_init(nc, n->a) || operand_need_init(nc, n->b))
+        return false;                          /* the runtime checks the value */
     int cc;
     if (emit_compare_flags(nc, n, ta, tb, &cc)) {
         x64_setcc_z(nc->code, cc, X64_RAX);
@@ -2574,6 +2642,7 @@ static int cc_turned(int cc) {
  * A comparison of two numbers leaves its answer in the flags, so the
  * branch reads it there: the answer never becomes a boolean first. */
 static void emit_cond_false(NComp *nc, Node *cond, int false_label) {
+    if (cond) nc->cur_line = cond->line;
     if (cond && cond->kind == N_COMPARE) {
         NType ta = infer_expr(nc, nc->cur, cond->a);
         NType tb = infer_expr(nc, nc->cur, cond->b);
@@ -2746,6 +2815,7 @@ static bool emit_list_index(NComp *nc, Node *n, NType et, Loc *out) {
 
 static void emit_expr(NComp *nc, Node *n, Loc *out) {
     if (!n) { out->kind = LOC_RAW; out->slot = alloc_temp(nc); return; }
+    nc->cur_line = n->line;
     NType t = infer_expr(nc, nc->cur, n);
     /* A contract may only use the forms the language allows in one. The
      * interpreter refuses the others when it evaluates the contract,
@@ -3164,7 +3234,7 @@ static void emit_store_name(NComp *nc, const char *name, Loc *value, int line) {
                 x64_mov_mem_r64(nc->code, X64_RAX, 8, X64_RCX);
                 return;
             }
-            if (l->type == TY_INT || l->type == TY_BOOL) {
+            if (!l->need_init && (l->type == TY_INT || l->type == TY_BOOL)) {
                 if (value->kind == LOC_INT) {
                     x64_mov_mem_r64(nc->code, X64_RBP, l->offset, value->reg);
                     return;
@@ -3174,7 +3244,7 @@ static void emit_store_name(NComp *nc, const char *name, Loc *value, int line) {
                 x64_mov_mem_r64(nc->code, X64_RBP, l->offset, X64_RAX);
                 return;
             }
-            if (l->type == TY_FLOAT) {
+            if (!l->need_init && l->type == TY_FLOAT) {
                 if (value->kind == LOC_FLOAT) {
                     x64_movsd_mem_xmm(nc->code, X64_RBP, l->offset, value->reg);
                     return;
@@ -3184,6 +3254,8 @@ static void emit_store_name(NComp *nc, const char *name, Loc *value, int line) {
                 x64_movsd_mem_xmm(nc->code, X64_RBP, l->offset, X64_XMM0);
                 return;
             }
+            /* A local that may be read before it is assigned holds a
+             * whole value: the value is written with its kind. */
             int s = num_to_raw(nc, value);
             x64_mov_r64_mem(nc->code, X64_RAX, X64_RBP, temp_off(nc, s));
             x64_mov_mem_r64(nc->code, X64_RBP, l->offset, X64_RAX);
@@ -3201,12 +3273,18 @@ static void emit_store_name(NComp *nc, const char *name, Loc *value, int line) {
         return;
     }
     if (global_find(nc, name) >= 0) {
+        int gi = global_find(nc, name);
         int s = num_to_raw(nc, value);
         emit_global_address(nc, name);
         x64_mov_r64_mem(nc->code, X64_RCX, X64_RBP, temp_off(nc, s));
         x64_mov_mem_r64(nc->code, X64_RAX, 0, X64_RCX);
         x64_mov_r64_mem(nc->code, X64_RCX, X64_RBP, temp_off(nc, s) + 8);
         x64_mov_mem_r64(nc->code, X64_RAX, 8, X64_RCX);
+        /* The name holds a value from now on: a later read of it is a
+         * read of a name that is defined. */
+        x64_lea_r64_rip_symbol(nc->code, X64_RSI, GBIND_SYM);
+        x64_mov_r64_imm64(nc->code, X64_RAX, 1);
+        x64_mov_mem_r64(nc->code, X64_RSI, gi * 8, X64_RAX);
         return;
     }
     fail(nc, line, "the name '%s' is not known", name);
@@ -3345,6 +3423,7 @@ static void emit_stmt(NComp *nc, Stmt *s) {
 
 static void emit_stmt_inner(NComp *nc, Stmt *s) {
     if (!s) return;
+    nc->cur_line = s->line;
     switch (s->kind) {
         case S_EXPR: {
             if (s->expr) {
@@ -3982,6 +4061,163 @@ static void emit_contract(NComp *nc, Node *expr, NFunc *fn, bool post, int line)
     x64_bind(nc->code, after);
 }
 
+/* ----------------------------------------------------------- the local init */
+
+/* The locals a function has to set to None when it starts.
+ *
+ * The interpreter sets every local of a frame to None. The native tier
+ * sets a local to None only when the local may be read before an
+ * assignment to it runs. A local the analysis proves is assigned before
+ * any read is left alone, and the assignment gives it its value, so the
+ * prologue of a function whose locals are all assigned before they are
+ * read stays as short as it was.
+ *
+ * The analysis walks the body with the set of locals that are
+ * definitely assigned. A read of a local that is not in the set marks
+ * the local; the set is carried across the branches and the loops. A
+ * loop body may not run, so the locals it assigns are not definitely
+ * assigned after the loop. */
+
+/* Marks the local a read names, when it is an ordinary local of the
+ * function. A capture is a cell, which is None until it is written, and
+ * a name of the module is not a local: neither is marked here. */
+static void da_read_name(NComp *nc, NFunc *fn, const char *name, uint8_t *a) {
+    int li = -1;
+    int fi = resolve_local(fn, name, &li);
+    if (fi < 0 || nc->funcs[fi] != fn) return;
+    if (fn->locals[li].cell) return;
+    if (!a[li]) fn->locals[li].need_init = 1;
+}
+
+/* Marks the local a target names as assigned. */
+static void da_assign(NComp *nc, NFunc *fn, const char *name, uint8_t *a) {
+    (void)nc;
+    if (!name) return;
+    int li = -1;
+    int fi = resolve_local(fn, name, &li);
+    if (fi < 0 || nc->funcs[fi] != fn) return;
+    if (fn->locals[li].cell) return;
+    a[li] = 1;
+}
+
+static void da_expr(NComp *nc, NFunc *fn, Node *n, uint8_t *a) {
+    if (!n) return;
+    if (n->kind == N_NAME && n->name) {
+        da_read_name(nc, fn, n->name, a);
+        return;
+    }
+    da_expr(nc, fn, n->a, a);
+    da_expr(nc, fn, n->b, a);
+    da_expr(nc, fn, n->c, a);
+    for (int i = 0; i < n->nkids; i++) da_expr(nc, fn, n->kids[i], a);
+}
+
+static void da_block(NComp *nc, NFunc *fn, Stmt **body, int nbody, uint8_t *a);
+
+static void da_stmt(NComp *nc, NFunc *fn, Stmt *s, uint8_t *a) {
+    if (!s) return;
+    switch (s->kind) {
+        case S_EXPR:
+        case S_ASSERT:
+            da_expr(nc, fn, s->expr, a);
+            return;
+        case S_RETURN:
+            da_expr(nc, fn, s->expr, a);
+            return;
+        case S_ASSIGN:
+            da_expr(nc, fn, s->expr, a);
+            da_assign(nc, fn, s->target && s->target->kind == N_NAME
+                          ? s->target->name : NULL, a);
+            return;
+        case S_AUGASSIGN:
+            /* the target is read and then written */
+            if (s->target && s->target->kind == N_NAME)
+                da_read_name(nc, fn, s->target->name, a);
+            da_expr(nc, fn, s->expr2, a);
+            da_assign(nc, fn, s->target && s->target->kind == N_NAME
+                          ? s->target->name : NULL, a);
+            return;
+        case S_IF: {
+            uint8_t *then = xcalloc((size_t)(fn->nlocals ? fn->nlocals : 1), 1);
+            memcpy(then, a, (size_t)(fn->nlocals ? fn->nlocals : 1));
+            da_block(nc, fn, s->body, s->nbody, then);
+            if (s->norelse > 0) {
+                uint8_t *els = xcalloc((size_t)(fn->nlocals ? fn->nlocals : 1), 1);
+                memcpy(els, a, (size_t)(fn->nlocals ? fn->nlocals : 1));
+                da_block(nc, fn, s->orelse, s->norelse, els);
+                for (int i = 0; i < fn->nlocals; i++) a[i] = then[i] && els[i];
+                free(els);
+            } else {
+                /* with no else the branch may not run: a local is
+                 * assigned after the statement only when it was assigned
+                 * before and the branch assigns it */
+                for (int i = 0; i < fn->nlocals; i++) a[i] = a[i] && then[i];
+            }
+            free(then);
+            return;
+        }
+        case S_WHILE:
+        case S_FOR:
+        case S_PARFOR: {
+            /* The body may not run: the locals it assigns are not
+             * definitely assigned after the loop. The target of a for
+             * is assigned at the start of every iteration, so it is
+             * assigned within the body. */
+            uint8_t *body = xcalloc((size_t)(fn->nlocals ? fn->nlocals : 1), 1);
+            memcpy(body, a, (size_t)(fn->nlocals ? fn->nlocals : 1));
+            if (s->kind == S_FOR && s->target && s->target->kind == N_NAME)
+                da_assign(nc, fn, s->target->name, body);
+            da_block(nc, fn, s->body, s->nbody, body);
+            free(body);
+            return;
+        }
+        case S_DEF:
+            /* the name of the function is bound here; the body of the
+             * nested function is its own function and is not walked */
+            da_assign(nc, fn, s->name, a);
+            return;
+        case S_EXPRLIST:
+            da_block(nc, fn, s->body, s->nbody, a);
+            return;
+        case S_GLOBAL:
+        case S_IMPORT:
+        case S_PASS:
+        case S_BREAK:
+        case S_CONTINUE:
+        case S_PARASSIGN:
+            return;
+        default:
+            return;
+    }
+}
+
+static void da_block(NComp *nc, NFunc *fn, Stmt **body, int nbody, uint8_t *a) {
+    for (int i = 0; i < nbody; i++) da_stmt(nc, fn, body[i], a);
+}
+
+/* Works out which locals of the function may be read before an
+ * assignment to them runs. */
+static void compute_need_init(NComp *nc, NFunc *fn) {
+    if (!fn->stmt) return;
+    int n = fn->nlocals ? fn->nlocals : 1;
+    uint8_t *a = xcalloc((size_t)n, 1);
+    /* The parameters are assigned when the function starts. */
+    for (int i = 0; i < fn->nlocals; i++)
+        if (fn->locals[i].param >= 0) a[i] = 1;
+    /* The precondition is checked before the body runs, with only the
+     * parameters assigned. */
+    if (fn->stmt->requires) da_expr(nc, fn, fn->stmt->requires, a);
+    /* The body. */
+    da_block(nc, fn, fn->stmt->body, fn->stmt->nbody, a);
+    /* The postcondition is checked after the body, with the value the
+     * function returns bound to `ret`. */
+    if (fn->stmt->ensures) {
+        if (fn->ret_local >= 0) a[fn->ret_local] = 1;
+        da_expr(nc, fn, fn->stmt->ensures, a);
+    }
+    free(a);
+}
+
 static void layout_frame(NComp *nc, NFunc *fn) {
     (void)nc;
     /* The three registers the caller leaves the arguments in come first,
@@ -3998,7 +4234,9 @@ static void layout_frame(NComp *nc, NFunc *fn) {
     for (int i = 0; i < fn->nlocals; i++) {
         NLocal *l = &fn->locals[i];
         if (l->cell) off += 8;
-        else if (l->type == TY_INT || l->type == TY_BOOL || l->type == TY_FLOAT) off += 8;
+        else if (!l->need_init &&
+                 (l->type == TY_INT || l->type == TY_BOOL || l->type == TY_FLOAT))
+            off += 8;
         else off += 16;
         l->offset = -off;
     }
@@ -4077,6 +4315,21 @@ static void emit_function(NComp *nc, NFunc *fn) {
         if (!fn->locals[i].cell) continue;
         x64_call_symbol(nc->code, "agm_rt_new_cell");
         x64_mov_mem_r64(nc->code, X64_RBP, fn->locals[i].offset, X64_RAX);
+    }
+
+    /* The locals that may be read before an assignment to them run are
+     * set to None here, the way the interpreter sets every local when a
+     * frame is made. A local the analysis proved is assigned before any
+     * read is left alone: the assignment gives it its value.
+     *
+     * Such a local holds a whole value, so that the None it holds before
+     * the assignment can be read; its slot is a whole slot of the frame. */
+    for (int i = 0; i < fn->nlocals; i++) {
+        NLocal *l = &fn->locals[i];
+        if (l->cell || !l->need_init) continue;
+        x64_mov_r64_imm64(nc->code, X64_RAX, 0);
+        x64_mov_mem_r64(nc->code, X64_RBP, l->offset, X64_RAX);
+        x64_mov_m64_imm32(nc->code, X64_RBP, l->offset + 8, NT_NIL);
     }
 
     /* The parameters. An argument that the caller did not give comes
@@ -4378,6 +4631,7 @@ bool agmt_native_build(Program *prog, const char *out_path,
     /* the frames */
     for (int i = 0; i < nc.nfuncs; i++) {
         NFunc *fn = nc.funcs[i];
+        compute_need_init(&nc, fn);
         fn->uses_rbx = body_makes_closure(fn->stmt ? fn->stmt->body : NULL,
                                           fn->stmt ? fn->stmt->nbody : 0);
         layout_frame(&nc, fn);
@@ -4387,6 +4641,16 @@ bool agmt_native_build(Program *prog, const char *out_path,
     for (int i = 0; i < nc.nglobals; i++) {
         static const uint8_t zero[16] = {0};
         data_add(&nc, nc.gnames[i], zero, 16, 16, 1);
+    }
+
+    /* the bound flag of every name of the module: a name the program
+     * has not assigned yet is not defined, the way the interpreter
+     * reports it. Every flag is one slot; the slots start at zero. */
+    {
+        size_t gb = (size_t)(nc.nglobals ? nc.nglobals : 1) * 8;
+        uint8_t *buf = xcalloc(gb, 1);
+        data_add(&nc, GBIND_SYM, buf, gb, 8, 1);
+        free(buf);
     }
 
     /* the code */

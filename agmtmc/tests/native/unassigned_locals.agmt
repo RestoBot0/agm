@@ -1,0 +1,61 @@
+# A local that may be read before an assignment to it runs holds None,
+# the way the interpreter gives None for every local of a frame.
+#
+# The native tier sets such a local to None when the function starts,
+# and leaves a local that is assigned before any read alone.
+
+# A whole number assigned in a branch that does not run.
+def cond_int(n):
+    if n > 0:
+        x = 10
+    print(x)
+
+cond_int(0)
+cond_int(5)
+
+# A whole number assigned after the read.
+def later_int():
+    print(y)
+    y = 7
+
+later_int()
+
+# A real number assigned in a branch that does not run.
+def cond_float(n):
+    if n > 0:
+        z = 1.5
+    print(z)
+
+cond_float(0)
+
+# A string assigned in a branch that does not run.
+def cond_str(n):
+    if n > 0:
+        s = "hi"
+    print(s)
+
+cond_str(0)
+
+# A second local assigned in a branch that does not run.
+def cond_second(n):
+    if n > 0:
+        a = 1
+        b = 2
+    print(b)
+
+cond_second(0)
+
+# The target of a loop over an empty list is read after the loop.
+def empty_loop():
+    for v in []:
+        pass
+    print(v)
+
+empty_loop()
+
+# A local assigned None before the read is None, not a number.
+def assigned_none():
+    q = None
+    print(q)
+
+assigned_none()
