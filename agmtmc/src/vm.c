@@ -871,6 +871,105 @@ bool agmt_set_attr(AgmCtx *ctx, AgmValue obj, const char *name, AgmValue val) {
     return false;
 }
 
+/* The methods of the containers, by their number.
+ *
+ * The native code knows the kind of the object a method belongs to and
+ * the name of the method, so it can call the method without looking
+ * the name up and without making the method. The numbers here are the
+ * numbers the native code uses; the two lists must agree. */
+enum {
+    AGMT_M_LIST_APPEND = 0, AGMT_M_LIST_POP, AGMT_M_LIST_INSERT,
+    AGMT_M_LIST_SORT, AGMT_M_LIST_INDEX, AGMT_M_LIST_COUNT,
+    AGMT_M_LIST_EXTEND, AGMT_M_LIST_REVERSE,
+    AGMT_M_STR_UPPER = 16, AGMT_M_STR_LOWER, AGMT_M_STR_STRIP,
+    AGMT_M_STR_SPLIT, AGMT_M_STR_JOIN, AGMT_M_STR_STARTSWITH,
+    AGMT_M_STR_ENDSWITH, AGMT_M_STR_REPLACE, AGMT_M_STR_FIND,
+    AGMT_M_DICT_GET = 32, AGMT_M_DICT_KEYS, AGMT_M_DICT_VALUES,
+    AGMT_M_DICT_ITEMS
+};
+
+/* The number of a method of a container, by its name. The answer is -1
+ * when the container has no such method. */
+int agmt_method_id(const char *kind, const char *name) {
+    if (strcmp(kind, "list") == 0) {
+        if (strcmp(name, "append") == 0) return AGMT_M_LIST_APPEND;
+        if (strcmp(name, "pop") == 0) return AGMT_M_LIST_POP;
+        if (strcmp(name, "insert") == 0) return AGMT_M_LIST_INSERT;
+        if (strcmp(name, "sort") == 0) return AGMT_M_LIST_SORT;
+        if (strcmp(name, "index") == 0) return AGMT_M_LIST_INDEX;
+        if (strcmp(name, "count") == 0) return AGMT_M_LIST_COUNT;
+        if (strcmp(name, "extend") == 0) return AGMT_M_LIST_EXTEND;
+        if (strcmp(name, "reverse") == 0) return AGMT_M_LIST_REVERSE;
+        return -1;
+    }
+    if (strcmp(kind, "str") == 0) {
+        if (strcmp(name, "upper") == 0) return AGMT_M_STR_UPPER;
+        if (strcmp(name, "lower") == 0) return AGMT_M_STR_LOWER;
+        if (strcmp(name, "strip") == 0) return AGMT_M_STR_STRIP;
+        if (strcmp(name, "split") == 0) return AGMT_M_STR_SPLIT;
+        if (strcmp(name, "join") == 0) return AGMT_M_STR_JOIN;
+        if (strcmp(name, "startswith") == 0) return AGMT_M_STR_STARTSWITH;
+        if (strcmp(name, "endswith") == 0) return AGMT_M_STR_ENDSWITH;
+        if (strcmp(name, "replace") == 0) return AGMT_M_STR_REPLACE;
+        if (strcmp(name, "find") == 0) return AGMT_M_STR_FIND;
+        return -1;
+    }
+    if (strcmp(kind, "dict") == 0) {
+        if (strcmp(name, "get") == 0) return AGMT_M_DICT_GET;
+        if (strcmp(name, "keys") == 0) return AGMT_M_DICT_KEYS;
+        if (strcmp(name, "values") == 0) return AGMT_M_DICT_VALUES;
+        if (strcmp(name, "items") == 0) return AGMT_M_DICT_ITEMS;
+        return -1;
+    }
+    return -1;
+}
+
+/* Calls a method of a container by its number. The receiver comes
+ * first, the way the interpreter gives it to the method. */
+AgmValue agmt_call_method(AgmCtx *ctx, AgmValue recv, int id,
+                           AgmValue *args, int n) {
+    /* The receiver comes first in the array the method receives. */
+    AgmValue small[8];
+    AgmValue *buf = small;
+    AgmValue *heap = NULL;
+    if (n + 1 > (int)(sizeof(small) / sizeof(small[0]))) {
+        heap = agmt_xmalloc(sizeof(AgmValue) * (size_t)(n + 1));
+        buf = heap;
+    }
+    buf[0] = recv;
+    for (int i = 0; i < n; i++) buf[i + 1] = args[i];
+    AgmValue out;
+    switch (id) {
+        case AGMT_M_LIST_APPEND: out = m_list_append(ctx, buf, n + 1); break;
+        case AGMT_M_LIST_POP: out = m_list_pop(ctx, buf, n + 1); break;
+        case AGMT_M_LIST_INSERT: out = m_list_insert(ctx, buf, n + 1); break;
+        case AGMT_M_LIST_SORT: out = m_list_sort(ctx, buf, n + 1); break;
+        case AGMT_M_LIST_INDEX: out = m_list_index(ctx, buf, n + 1); break;
+        case AGMT_M_LIST_COUNT: out = m_list_count(ctx, buf, n + 1); break;
+        case AGMT_M_LIST_EXTEND: out = m_list_extend(ctx, buf, n + 1); break;
+        case AGMT_M_LIST_REVERSE: out = m_list_reverse(ctx, buf, n + 1); break;
+        case AGMT_M_STR_UPPER: out = m_str_upper(ctx, buf, n + 1); break;
+        case AGMT_M_STR_LOWER: out = m_str_lower(ctx, buf, n + 1); break;
+        case AGMT_M_STR_STRIP: out = m_str_strip(ctx, buf, n + 1); break;
+        case AGMT_M_STR_SPLIT: out = m_str_split(ctx, buf, n + 1); break;
+        case AGMT_M_STR_JOIN: out = m_str_join(ctx, buf, n + 1); break;
+        case AGMT_M_STR_STARTSWITH: out = m_str_startswith(ctx, buf, n + 1); break;
+        case AGMT_M_STR_ENDSWITH: out = m_str_endswith(ctx, buf, n + 1); break;
+        case AGMT_M_STR_REPLACE: out = m_str_replace(ctx, buf, n + 1); break;
+        case AGMT_M_STR_FIND: out = m_str_find(ctx, buf, n + 1); break;
+        case AGMT_M_DICT_GET: out = m_dict_get(ctx, buf, n + 1); break;
+        case AGMT_M_DICT_KEYS: out = m_dict_keys(ctx, buf, n + 1); break;
+        case AGMT_M_DICT_VALUES: out = m_dict_values(ctx, buf, n + 1); break;
+        case AGMT_M_DICT_ITEMS: out = m_dict_items(ctx, buf, n + 1); break;
+        default:
+            if (heap) free(heap);
+            agmt_error(ctx, 0, "the object has no such method");
+            return agm_nil();
+    }
+    if (heap) free(heap);
+    return out;
+}
+
 bool agmt_index(AgmCtx *ctx, AgmValue obj, AgmValue idx, AgmValue *out) {
     switch (obj.t) {
         case AGM_LIST: {

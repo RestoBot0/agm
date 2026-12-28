@@ -23,6 +23,15 @@ typedef struct {
     uint64_t t;   /* the tag */
 } AgmRaw;
 
+/* The layout of a list.
+ *
+ * The native backend reads the item of a list itself when it knows
+ * what the list holds: it needs the count of the items and the place
+ * they are kept in. The offsets below are the ones it uses, and the
+ * runtime checks that its own lists are laid out that way. */
+#define AGL_LEN    8      /* the count of the items */
+#define AGL_ITEMS  24     /* the address of the items */
+
 /* The tags. They are the tags of the runtime, in the same order. */
 #define NT_NIL    0
 #define NT_BOOL   1
@@ -106,6 +115,10 @@ AgmRaw agm_rt_setindex(AgmRaw obj, AgmRaw idx, AgmRaw val);
 AgmRaw agm_rt_dict_new(void);
 AgmRaw agm_rt_dict_set(AgmRaw dict, AgmRaw key, AgmRaw val);
 AgmRaw agm_rt_getattr(AgmRaw obj, AgmRaw name);
+/* A method of a container, called by its number. The number is the one
+ * the runtime gives to the method, so the name is not looked up and the
+ * method is not made. */
+AgmRaw agm_rt_call_method(AgmRaw recv, int id, AgmRaw *args, int n, int line);
 AgmRaw agm_rt_iter(AgmRaw seq);
 int64_t agm_rt_iter_next(AgmRaw it, AgmRaw *out);
 AgmRaw agm_rt_range(int64_t start, int64_t stop, int64_t step);

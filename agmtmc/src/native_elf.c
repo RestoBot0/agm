@@ -576,9 +576,19 @@ bool elf_write_executable(const char *path,
     /* The read-only data. */
     if (rodata_len) {
         fseek(f, (long)rodata_off, SEEK_SET);
+        size_t at = 0;
         for (int i = 0; i < ndata; i++) {
             if (prog->data[i].writable) continue;
+            /* The room the alignment asks for is left empty. */
+            while (at < item_off[i]) {
+                static const uint8_t zero[16] = {0};
+                size_t pad = item_off[i] - at;
+                size_t chunk = pad < sizeof(zero) ? pad : sizeof(zero);
+                fwrite(zero, 1, chunk, f);
+                at += chunk;
+            }
             fwrite(prog->data[i].bytes, 1, prog->data[i].len, f);
+            at += prog->data[i].len;
         }
     }
 
@@ -587,9 +597,18 @@ bool elf_write_executable(const char *path,
     if (data_len) fwrite(data, 1, data_len, f);
     if (wdata_len) {
         fseek(f, (long)(data_off + off_named), SEEK_SET);
+        size_t at = 0;
         for (int i = 0; i < ndata; i++) {
             if (!prog->data[i].writable) continue;
+            while (at < item_off[i]) {
+                static const uint8_t zero[16] = {0};
+                size_t pad = item_off[i] - at;
+                size_t chunk = pad < sizeof(zero) ? pad : sizeof(zero);
+                fwrite(zero, 1, chunk, f);
+                at += chunk;
+            }
             fwrite(prog->data[i].bytes, 1, prog->data[i].len, f);
+            at += prog->data[i].len;
         }
     }
     fseek(f, (long)(data_off + off_dynstr), SEEK_SET);

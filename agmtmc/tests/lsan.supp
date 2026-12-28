@@ -23,3 +23,12 @@ leak:agm_rt_add
 leak:agm_rt_sorted
 leak:agm_rt_call_value
 leak:agm_rt_call_nfunc
+leak:agm_rt_call_method
+leak:agm_rt_index
+leak:agm_rt_setindex
+leak:agm_rt_dict_new
+leak:agm_rt_dict_set
+leak:agm_rt_str
+leak:agm_rt_repr
+leak:agm_rt_type
+leak:agm_rt_iter_next

@@ -9,9 +9,17 @@
 #include "agmtmc.h"
 #include "native_abi.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* The layout of a list is a contract between the native backend and
+ * the runtime: the backend reads the item of a list itself when it
+ * knows what the list holds. The check below says that the two agree. */
+_Static_assert(offsetof(AgmList, len) == AGL_LEN, "the layout of a list changed");
+_Static_assert(offsetof(AgmList, items) == AGL_ITEMS, "the layout of a list changed");
+_Static_assert(sizeof(AgmValue) == 16, "the layout of a value changed");
 
 /* The context the library uses for the builtins and for the errors. */
 static AgmCtx *g_ctx = NULL;
@@ -193,13 +201,125 @@ BUILTIN(rand_uniform, agm_rand_uniform)
         return to_raw(out);                                      \
     }
 
-ARITH(add, agm_add)
-ARITH(sub, agm_sub)
-ARITH(mul, agm_mul)
-ARITH(div, agm_div)
 ARITH(floordiv, agm_floordiv)
 ARITH(mod, agm_mod)
 ARITH(pow, agm_pow)
+
+/* The number a value holds, when it holds a number. */
+static inline double raw_double(AgmRaw v) {
+    if (v.t == NT_FLOAT) {
+        double d;
+        memcpy(&d, &v.p, sizeof(d));
+        return d;
+    }
+    return (double)(int64_t)v.p;
+}
+
+static inline bool raw_is_num(AgmRaw v) {
+    return v.t == NT_INT || v.t == NT_FLOAT;
+}
+
+/* The bits of a double. */
+static inline uint64_t double_bits(double d) {
+    uint64_t b;
+    memcpy(&b, &d, sizeof(b));
+    return b;
+}
+
+/* The addition of two numbers.
+ *
+ * The two kinds of numbers are told apart first: the common case
+ * should not walk through every kind of value the language knows.
+ * The answer and the failure are the ones of the runtime. */
+AgmRaw agm_rt_add(AgmRaw a, AgmRaw b, int line) {
+    if (a.t == NT_INT && b.t == NT_INT) {
+        int64_t r;
+        if (__builtin_add_overflow((int64_t)a.p, (int64_t)b.p, &r)) {
+            fprintf(stderr, "agmtmc: integer overflow in '+'\n");
+            agm_rt_fail_at(line, "arithmetic error");
+        }
+        AgmRaw out;
+        out.p = (uint64_t)r;
+        out.t = NT_INT;
+        return out;
+    }
+    if (raw_is_num(a) && raw_is_num(b)) {
+        AgmRaw out;
+        out.p = double_bits(raw_double(a) + raw_double(b));
+        out.t = NT_FLOAT;
+        return out;
+    }
+    AgmValue va = from_raw(a), vb = from_raw(b), out;
+    if (!agm_add(va, vb, &out)) agm_rt_fail_at(line, "arithmetic error");
+    return to_raw(out);
+}
+
+/* The subtraction of two numbers. */
+AgmRaw agm_rt_sub(AgmRaw a, AgmRaw b, int line) {
+    if (a.t == NT_INT && b.t == NT_INT) {
+        int64_t r;
+        if (__builtin_sub_overflow((int64_t)a.p, (int64_t)b.p, &r)) {
+            fprintf(stderr, "agmtmc: integer overflow in '-'\n");
+            agm_rt_fail_at(line, "arithmetic error");
+        }
+        AgmRaw out;
+        out.p = (uint64_t)r;
+        out.t = NT_INT;
+        return out;
+    }
+    if (raw_is_num(a) && raw_is_num(b)) {
+        AgmRaw out;
+        out.p = double_bits(raw_double(a) - raw_double(b));
+        out.t = NT_FLOAT;
+        return out;
+    }
+    AgmValue va = from_raw(a), vb = from_raw(b), out;
+    if (!agm_sub(va, vb, &out)) agm_rt_fail_at(line, "arithmetic error");
+    return to_raw(out);
+}
+
+/* The multiplication of two numbers. */
+AgmRaw agm_rt_mul(AgmRaw a, AgmRaw b, int line) {
+    if (a.t == NT_INT && b.t == NT_INT) {
+        int64_t r;
+        if (__builtin_mul_overflow((int64_t)a.p, (int64_t)b.p, &r)) {
+            fprintf(stderr, "agmtmc: integer overflow in '*'\n");
+            agm_rt_fail_at(line, "arithmetic error");
+        }
+        AgmRaw out;
+        out.p = (uint64_t)r;
+        out.t = NT_INT;
+        return out;
+    }
+    if (raw_is_num(a) && raw_is_num(b)) {
+        AgmRaw out;
+        out.p = double_bits(raw_double(a) * raw_double(b));
+        out.t = NT_FLOAT;
+        return out;
+    }
+    AgmValue va = from_raw(a), vb = from_raw(b), out;
+    if (!agm_mul(va, vb, &out)) agm_rt_fail_at(line, "arithmetic error");
+    return to_raw(out);
+}
+
+/* The division of two numbers. It always gives a double, and the
+ * divisor may not be zero. */
+AgmRaw agm_rt_div(AgmRaw a, AgmRaw b, int line) {
+    if (raw_is_num(a) && raw_is_num(b)) {
+        double y = raw_double(b);
+        if (y == 0.0) {
+            fprintf(stderr, "agmtmc: division by zero\n");
+            agm_rt_fail_at(line, "arithmetic error");
+        }
+        AgmRaw out;
+        out.p = double_bits(raw_double(a) / y);
+        out.t = NT_FLOAT;
+        return out;
+    }
+    AgmValue va = from_raw(a), vb = from_raw(b), out;
+    if (!agm_div(va, vb, &out)) agm_rt_fail_at(line, "arithmetic error");
+    return to_raw(out);
+}
 
 AgmRaw agm_rt_neg(AgmRaw a, int line) {
     AgmValue va = from_raw(a), out;
@@ -326,8 +446,12 @@ AgmRaw agm_rt_list_append(AgmRaw list, AgmRaw item) {
 
 AgmRaw agm_rt_index(AgmRaw obj, AgmRaw idx) {
     AgmValue out;
-    if (!agmt_index(ctx(), from_raw(obj), from_raw(idx), &out))
-        agm_rt_fail_msg("the index does not exist");
+    AgmCtx *c = ctx();
+    if (!agmt_index(c, from_raw(obj), from_raw(idx), &out)) {
+        /* The runtime says what went wrong. The native code says the
+         * same, the way the interpreter says it. */
+        agm_rt_fail_at(0, c->error ? c->error : "the index does not exist");
+    }
     return to_raw(out);
 }
 
@@ -350,6 +474,26 @@ AgmRaw agm_rt_getattr(AgmRaw obj, AgmRaw name) {
     if (v.t != AGM_STR) agm_rt_fail_msg("the attribute name is not a string");
     if (!agmt_get_attr(ctx(), from_raw(obj), v.u.str->p, &out))
         agm_rt_fail_msg("the object has no such attribute");
+    return to_raw(out);
+}
+
+/* Calls a method of a container by its number.
+ *
+ * The native code knows the kind of the object and the name of the
+ * method, so the name is not looked up and the method is not made:
+ * only the call itself is left. The receiver comes first, the way the
+ * interpreter gives it to the method. */
+AgmRaw agm_rt_call_method(AgmRaw recv, int id, AgmRaw *args, int n, int line) {
+    AgmValue *vals = NULL;
+    AgmValue small[8];
+    if (n > 0) {
+        if (n <= (int)(sizeof(small) / sizeof(small[0]))) vals = small;
+        else vals = agmt_xmalloc(sizeof(AgmValue) * (size_t)n);
+        for (int i = 0; i < n; i++) vals[i] = from_raw(args[i]);
+    }
+    AgmValue out = agmt_call_method(ctx(), from_raw(recv), id, vals, n);
+    if (vals && vals != small) free(vals);
+    (void)line;
     return to_raw(out);
 }
 

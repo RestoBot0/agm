@@ -550,6 +550,12 @@ int agmt_call_function(AgmCtx *ctx, AgmValue fnval, AgmValue *args, int nargs, A
 
 /* attribute / index operations shared by the VM and the AOT runtime */
 bool agmt_get_attr(AgmCtx *ctx, AgmValue obj, const char *name, AgmValue *out);
+/* The number of a method of a container, by the kind of the container
+ * and the name of the method. The answer is -1 when there is no such
+ * method. */
+int agmt_method_id(const char *kind, const char *name);
+/* Calls a method of a container by its number. */
+AgmValue agmt_call_method(AgmCtx *ctx, AgmValue recv, int id, AgmValue *args, int n);
 bool agmt_set_attr(AgmCtx *ctx, AgmValue obj, const char *name, AgmValue val);
 bool agmt_index(AgmCtx *ctx, AgmValue obj, AgmValue idx, AgmValue *out);
 bool agmt_set_index(AgmCtx *ctx, AgmValue obj, AgmValue idx, AgmValue val);
