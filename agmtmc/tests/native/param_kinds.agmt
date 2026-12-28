@@ -1,0 +1,29 @@
+# The kinds of a parameter.
+#
+# A parameter that takes more than one kind cannot come in a register:
+# the kind of the value is not known, so the tag has to travel with the
+# payload. The calls below must give the same answers as the
+# interpreter gives.
+
+def mixed(a):
+    return a
+
+print(mixed(1))
+print(mixed(2.5))
+print(mixed("text"))
+
+def kinded(a, b):
+    if a == 1:
+        return b
+    return a
+
+print(kinded(1, "yes"))
+print(kinded(2, "no"))
+
+def booled(a):
+    if a:
+        return "true"
+    return "false"
+
+print(booled(1))
+print(booled(0))

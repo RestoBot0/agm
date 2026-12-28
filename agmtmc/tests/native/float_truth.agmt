@@ -1,0 +1,37 @@
+# The truth of a double.
+#
+# The machine has to tell a zero from a double that is not zero, and
+# it has to tell a double that is not zero from a nan. The register
+# that holds the zero must be the one the comparison reads.
+
+def zero():
+    c = 1.5 * 2.0
+    x = 0.0
+    if x:
+        return "true"
+    return "false"
+
+def not_zero():
+    c = 1.5 * 2.0
+    y = 3.25
+    if y:
+        return "true"
+    return "false"
+
+def negative():
+    c = 1.5 * 2.0
+    z = -0.5
+    if z:
+        return "true"
+    return "false"
+
+def plain():
+    w = 0.0
+    if w:
+        return "true"
+    return "false"
+
+print(zero())
+print(not_zero())
+print(negative())
+print(plain())

@@ -1,0 +1,35 @@
+# An augmented assignment says what the name holds afterwards: a
+# division always gives a double, and a name that grows keeps being a
+# list.
+
+total = 10
+total += 5
+print(total)
+total -= 3
+print(total)
+total *= 2
+print(total)
+total /= 4
+print(total)
+
+count = 0
+count += 1
+count += 2
+print(count)
+
+items = [1, 2]
+items += [3]
+print(items)
+
+def local_case():
+    a = 10
+    a /= 4
+    return a
+
+def local_list():
+    xs = [1]
+    xs += [2]
+    return xs
+
+print(local_case())
+print(local_list())

@@ -1,0 +1,24 @@
+# A name that holds an integer and later a double has no single kind:
+# the machine cannot read its slot as a number, so the operations on it
+# go through the runtime, the way the interpreter does them.
+
+def compare():
+    x = 1
+    x = 2.5
+    if x < 3.0:
+        return "yes"
+    return "no"
+
+def multiply():
+    y = 10
+    y = 0.5
+    return y * 4
+
+def both():
+    z = 1
+    z = 2.5
+    return z + 1
+
+print(compare())
+print(multiply())
+print(both())

@@ -1,0 +1,116 @@
+# The items of a list.
+#
+# The native code reads the item of a list itself when it knows what
+# the list holds: the count of the items is read, the index is checked
+# against it, and the item is read from the place the list keeps its
+# items. The kinds of the items are only known while the list stays in
+# the hands of the program: a list that is given away, written down
+# under another name or filled with something else does not have items
+# the compiler may count on.
+
+# A list that holds whole numbers.
+ints = [10, 20, 30]
+print(ints[0])
+print(ints[1] + ints[2])
+
+# A list that holds doubles.
+doubles = [1.5, 2.5, 3.5]
+print(doubles[0])
+print(doubles[1] * doubles[2])
+
+# A negative index counts from the end of the list.
+print(doubles[-1])
+print(doubles[-3])
+
+# A list that grows.
+grown = []
+grown.append(1.25)
+grown.append(2.25)
+print(grown[0])
+print(grown[1])
+
+# A list that is given to a function that only reads it.
+def total(l):
+    s = 0.0
+    i = 0
+    while i < len(l):
+        s = s + l[i]
+        i = i + 1
+    return s
+
+print(total(doubles))
+print(total(grown))
+
+# A list that holds more than one kind: the compiler may not count on
+# the items, and the runtime reads them.
+mixed = [1.5, "two", 3.5]
+print(mixed[0])
+print(mixed[1])
+print(mixed[2])
+
+# A list that grows with something else.
+changed = []
+changed.append(1.5)
+changed.append("two")
+print(changed[0])
+print(changed[1])
+
+# A list that is given to a function that changes it: the function may
+# put anything in it.
+def fill(l):
+    l.append(9.5)
+    return l
+
+filled = [1.5]
+fill(filled)
+print(filled[0])
+print(filled[1])
+
+# A list that is written down under another name: the two names hold
+# the same list.
+alias = [3.5, 4.5]
+other = alias
+other.append(5.5)
+print(alias[0])
+print(alias[1])
+print(alias[2])
+
+# A list that a function of the module changes.
+module_level = [6.5]
+
+def grow():
+    global module_level
+    module_level.append(7.5)
+
+grow()
+print(module_level[0])
+print(module_level[1])
+
+# A list of lists: the items are lists, and the compiler leaves them
+# to the runtime.
+lists = [[1.5], [2.5]]
+print(lists[0][0])
+print(lists[1][0])
+
+# A list that is put in a tuple: the tuple may give it back.
+in_tuple = ([8.5],)
+print(in_tuple[0][0])
+
+# A list that is put in a dictionary: the dictionary may give it back.
+def hidden(l):
+    d = {}
+    d["k"] = l
+    d["k"].append(6.5)
+    return l[1]
+
+hidden_list = [1.5]
+print(hidden(hidden_list))
+
+# A list that is given another name inside a function.
+def renamed(l):
+    other = l
+    other.append(7.5)
+    return l[1]
+
+renamed_list = [2.5]
+print(renamed(renamed_list))

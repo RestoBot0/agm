@@ -1,0 +1,73 @@
+# The shapes of a call.
+#
+# A function whose call sites always give every argument, and whose
+# parameters are all whole numbers, takes its arguments in registers.
+# The other shapes keep the array of the arguments. Every shape must
+# give the same answer.
+
+# the plain shape: the arguments come in registers
+def add(a, b):
+    return a + b
+
+print(add(3, 4))
+print(add(add(1, 2), add(3, 4)))
+
+# a function that is called with fewer arguments than it has
+def partly(a, b):
+    if b == 0:
+        return a
+    return a + b
+
+print(partly(5, 0))
+print(partly(5, 6))
+
+# a function with a default
+def with_default(a, b=10):
+    return a * b
+
+print(with_default(3))
+print(with_default(3, 4))
+
+# a function that is used as a value
+def as_value(a):
+    return a + 1
+
+f = as_value
+print(f(41))
+print(as_value(1))
+
+# a function whose parameter is given another kind
+def reassigned(a):
+    a = a + 1
+    return a
+
+print(reassigned(10))
+
+# a function with a precondition
+def checked(a):
+    requires a > 0
+    return a * 2
+
+print(checked(21))
+
+# a function that captures a name
+def outer(x):
+    def inner(y):
+        return y + x
+    return inner(5)
+
+print(outer(2))
+
+# a function of the module that calls itself
+def fact(n):
+    if n <= 1:
+        return 1
+    return n * fact(n - 1)
+
+print(fact(6))
+
+# a function with many arguments
+def many(a, b, c, d, e, f):
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6
+
+print(many(1, 2, 3, 4, 5, 6))

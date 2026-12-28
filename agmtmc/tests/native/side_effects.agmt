@@ -1,0 +1,33 @@
+# The sides of a comparison happen once.
+#
+# The machine compares two numbers by reading them. A side that has a
+# meaning of its own - a call that writes something down - must happen
+# once, and not twice: the answer of the interpreter is the answer the
+# native code has to give.
+
+log = []
+
+def note(x):
+    log.append(x)
+    return x
+
+# The equality of two doubles cannot be left in the flags alone, so the
+# sides are read again. They must not happen again.
+if note(1.5) == note(2.5):
+    print("eq")
+else:
+    print("ne")
+
+# The same, with the order turned the other way round.
+if note(3.5) != note(4.5):
+    print("ne")
+else:
+    print("eq")
+
+# The equality of two whole numbers.
+if note(5) == note(5):
+    print("eq")
+else:
+    print("ne")
+
+print(len(log))
