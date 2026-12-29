@@ -4429,6 +4429,14 @@ static void emit_function(NComp *nc, NFunc *fn) {
 /* The whole program. */
 bool agmt_native_build(Program *prog, const char *out_path,
                         char *err, size_t errlen) {
+    /* The typed tier is tried first. It compiles a program whose every
+     * value has one static type with its locals in registers and no
+     * boxing; a program outside its subset is refused, and the general
+     * tier below writes it. AGMT_NO_FAST=1 skips the typed tier. */
+    if (!getenv("AGMT_NO_FAST")) {
+        int fast = agmt_native_fast(prog, out_path, err, errlen);
+        if (fast) return fast > 0;
+    }
     NComp nc;
     memset(&nc, 0, sizeof(nc));
     nc.code = x64_new();

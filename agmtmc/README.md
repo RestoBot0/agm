@@ -36,7 +36,7 @@ The pillars are documented in [docs/PILLARS.md](docs/PILLARS.md).
 ```sh
 cd agmtmc
 make            # builds bin/agmtmc
-make runtime    # builds lib/libagmtmc_rt.a, used by `agmtmc build`
+make runtime    # builds lib/libagmtmc_rt.a, lib/libagmtmc_rt.so and lib/agmstub
 make test       # runs the test suite
 make bench      # runs the benchmarks and rewrites benchmarks/RESULTS.md
 ```
@@ -46,7 +46,9 @@ The build needs a C11 compiler, POSIX threads and libm. Nothing else.
 `make runtime` is optional. When `lib/libagmtmc_rt.a` exists, `agmtmc
 build` links the generated program against that archive; when it does
 not, the runtime is compiled from source instead. The program that comes
-out is the same either way.
+out is the same either way. `make runtime` also builds the shared library
+`lib/libagmtmc_rt.so` and the static host `lib/agmstub` that the typed
+tier (below) writes typed programs into.
 
 ## The command line
 
@@ -59,6 +61,30 @@ agmtmc repl                                       interactive session
 agmtmc test <file.agmt>...                        run test files
 agmtmc version
 ```
+
+## The two native tiers
+
+`agmtmc build` first tries the **typed tier** (`src/native_fast.c`):
+when every value has one static type (int, float, bool, list of int or
+of float), locals live in registers, nothing is boxed, and integer
+overflow and list bounds are still checked. Anything else (strings as
+values, dictionaries, closures, contracts, default arguments, module
+imports, functions reading globals, a name that may be read before it
+is assigned) is refused, and the **general tier** takes it. Refusing is
+always safe; guessing a type never is. `AGMT_NO_FAST=1` forces the
+general tier; `AGMT_DUMP_TYPES=1` says why a program was refused.
+
+Typed programs are written into a static host (`lib/agmstub`, built by
+`make runtime`; `AGMT_NO_STATIC=1` to skip), so they start without a
+dynamic loader. On a machine with AVX-512, counted loops whose only
+shared state is an integer sum run eight lanes at a time (`AGMT_NO_SIMD=1`
+to skip); such a binary needs AVX-512 to run. Pure one-argument recursion
+is unfolded two levels and repeated calls are computed once.
+
+The general tier (`src/native.c`) writes a whole value for every name
+and every temporary, and carries the full type inference, the checked
+arithmetic and the interpreter-compatible handling of unassigned locals
+and undefined globals.
 
 ## The reader
 
@@ -114,9 +140,10 @@ It is worth being clear about the edges:
   are not in it yet, and it refuses a program that uses them rather than
   answering differently from the interpreter: the parallel loops, and the
   statistics of the bytecode machine.
-* **The specialised tier is a dispatch shape, not a compiler.** It folds
-  the constant operand of a binary operation into the operation. It does
-  not change what the program computes.
+* **The typed tier is a subset, not a guess.** It compiles only a
+  program whose every value has one static type, and refuses anything
+  outside that subset; it never guesses a type. The general tier
+  writes every other program, with the same answers as the interpreter.
 * **A `parallel for` loop copies the globals it reads.** A name that the
   body writes to is local to the iteration, unless the body declares it
   `global`. There is no synchronised reduction.

@@ -20,6 +20,11 @@ set -e
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
 
+# The static host of typed programs is linked -static and is never
+# sanitized. The sweep turns it off, so a typed program loads the
+# runtime library the sweep built and is checked with it.
+export AGMT_NO_STATIC=1
+
 WHICH=${1:-all}
 
 build() {

@@ -1,0 +1,16 @@
+# unfolded pure recursion and append-then-sum
+def f(n):
+    if n < 3:
+        return n * n - 3
+    return f(n - 1) - (f(n - 3) + n) + f(n - 2)
+
+def g(n):
+    out = []
+    i = 0
+    while i < n:
+        out.append(float(i) * 0.1)
+        i = i + 1
+    return sum(out)
+
+for i in range(-2, 15):
+    print(f(i), g(i))
