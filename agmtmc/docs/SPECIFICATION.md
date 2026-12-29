@@ -360,7 +360,39 @@ The instruction counter counts the work once: the workers of a
 `parallel for` loop are counted once, so the serial and the parallel
 form of the same work report the same number.
 
-## 8. Reserved words and limits
+## 8. The `native` module
+
+```python
+import native
+
+native.sum(xs)            # the sum of a list of numbers
+native.mean(xs)           # the mean of a list of numbers
+native.dot(a, b)          # the dot product of two lists of numbers
+native.scale(xs, k)       # xs[i] = xs[i] * k, in place
+native.scaled_add(a, b)   # a[i] = a[i] + b[i], in place
+```
+
+The `native` module is the offloading surface for library code. A
+library such as NumPy or PyTorch is written in Python for its control
+flow but reaches into a compiled backend -- C, C++, CUDA -- to do the
+heavy numeric work. That compiled backend is the layer this module
+replaces: the library's Python-level control flow runs unchanged inside
+AGM, and where it would hand a buffer to its acceleration code it calls
+one of these kernels instead. The kernel is a plain C function, so the
+offloaded maths runs as native AGMtMC machine code rather than through
+a foreign acceleration library. The library is not translated, not
+rewritten, and not merely wrapped; only the call that would have gone
+to C is redirected to the kernel.
+
+The kernels are ordinary module functions, so they are reachable from
+both tiers: the interpreter calls them through the module, and the
+native tier calls the same C through the `agm_rt_*` entry points, which
+is why the two tiers agree on every answer. `native.scale` and
+`native.scaled_add` modify their first argument in place and return it,
+the way a library's in-place kernel does, so the caller keeps its
+buffer.
+
+## 9. Reserved words and limits
 
 The keywords in section 1.4 cannot be used as names. There are no other
 reserved words.

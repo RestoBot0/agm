@@ -530,6 +530,16 @@ AgmValue agm_agm_pack(AgmCtx *ctx, AgmValue *args, int n);
 AgmValue agm_agm_unpack(AgmCtx *ctx, AgmValue *args, int n);
 AgmValue agm_agm_stats(AgmCtx *ctx, AgmValue *args, int n);
 
+/* The `native` module: the offloading surface for library code. These
+ * are the kernels a library reaches when it would hand a buffer to its
+ * compiled acceleration backend; the library's own control flow runs
+ * as AGM and the maths here runs natively. */
+AgmValue agm_native_sum(AgmCtx *ctx, AgmValue *args, int n);
+AgmValue agm_native_mean(AgmCtx *ctx, AgmValue *args, int n);
+AgmValue agm_native_dot(AgmCtx *ctx, AgmValue *args, int n);
+AgmValue agm_native_scale(AgmCtx *ctx, AgmValue *args, int n);
+AgmValue agm_native_scaled_add(AgmCtx *ctx, AgmValue *args, int n);
+
 /* Pillar IV: reversible integer wavelet + adaptive range coder */
 AgmValue agm_wave_pack_i64(const int64_t *vals, size_t n, size_t *out_len);
 AgmValue agm_wave_unpack_i64(const char *data, size_t len, size_t n);

@@ -192,6 +192,15 @@ BUILTIN(rand_seed, agm_rand_seed)
 BUILTIN(rand_next, agm_rand_next)
 BUILTIN(rand_uniform, agm_rand_uniform)
 
+/* The kernels of the `native` module. They are the offloading surface
+ * for library code: a library's control flow runs as AGM and reaches
+ * here where it would have handed a buffer to its compiled backend. */
+BUILTIN(native_sum, agm_native_sum)
+BUILTIN(native_mean, agm_native_mean)
+BUILTIN(native_dot, agm_native_dot)
+BUILTIN(native_scale, agm_native_scale)
+BUILTIN(native_scaled_add, agm_native_scaled_add)
+
 /* ----------------------------------------------------------- arithmetic */
 
 #define ARITH(name, call)                                        \

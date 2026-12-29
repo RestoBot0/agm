@@ -2007,6 +2007,11 @@ static const NModuleFn MODULE_FNS[] = {
     {"rand", "seed", "agm_rt_rand_seed"},
     {"rand", "next", "agm_rt_rand_next"},
     {"rand", "uniform", "agm_rt_rand_uniform"},
+    {"native", "sum", "agm_rt_native_sum"},
+    {"native", "mean", "agm_rt_native_mean"},
+    {"native", "dot", "agm_rt_native_dot"},
+    {"native", "scale", "agm_rt_native_scale"},
+    {"native", "scaled_add", "agm_rt_native_scaled_add"},
 };
 
 static const NModuleFn *find_module_fn(const char *module, const char *name) {

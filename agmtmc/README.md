@@ -86,6 +86,33 @@ and every temporary, and carries the full type inference, the checked
 arithmetic and the interpreter-compatible handling of unassigned locals
 and undefined globals.
 
+## Running library code on the native kernels
+
+The `native` module (`src/accel.c`) is the offloading surface for
+existing library code. A library such as NumPy or PyTorch is written in
+Python for its control flow but hands its buffers to a compiled backend
+(C, C++, CUDA) for the heavy maths. That backend is what this module
+replaces: the library's Python-level control flow runs unchanged inside
+AGM, and where it would call into C it calls a kernel here instead. The
+library is not translated, not rewritten, and not merely wrapped -- only
+the acceleration call is redirected, and the maths runs as native AGMtMC
+machine code.
+
+```python
+import native
+
+native.sum(xs)            # the sum of a list of numbers
+native.mean(xs)           # the mean of a list of numbers
+native.dot(a, b)          # the dot product of two lists of numbers
+native.scale(xs, k)       # xs[i] = xs[i] * k, in place
+native.scaled_add(a, b)   # a[i] = a[i] + b[i], in place
+```
+
+The kernels are plain C, so they are reachable from both tiers and the
+two agree on every answer. Offloading a reduction or a dot product to a
+kernel is several times faster than running the same loop in the
+interpreter, and the gain grows with the size of the buffer.
+
 ## The reader
 
 `agmtmc repl` is a session on the bytecode machine. It keeps one module

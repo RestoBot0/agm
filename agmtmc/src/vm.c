@@ -786,20 +786,35 @@ static AgmModule *build_agm_module(void) {
     return m;
 }
 
+/* The `native` module: the kernels that replace a library's compiled
+ * acceleration backend. A program imports it and calls the kernels where
+ * the library would hand a buffer to its C/CUDA code, so the library's
+ * Python-level control flow runs as AGM and the maths is native. */
+static AgmModule *build_native_module(void) {
+    AgmModule *m = agmt_module_new("native");
+    agmt_module_add(m, "sum", agm_native_sum);
+    agmt_module_add(m, "mean", agm_native_mean);
+    agmt_module_add(m, "dot", agm_native_dot);
+    agmt_module_add(m, "scale", agm_native_scale);
+    agmt_module_add(m, "scaled_add", agm_native_scaled_add);
+    return m;
+}
+
 /* The builtin modules are built once and shared by every import. */
-static AgmModule *g_builtin_modules[4];
-static const char *g_builtin_names[4] = {"math", "time", "rand", "agm"};
+static AgmModule *g_builtin_modules[5];
+static const char *g_builtin_names[5] = {"math", "time", "rand", "agm", "native"};
 
 AgmModule *agmt_builtin_module(const char *name) {
     if (!name) return NULL;
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         if (strcmp(name, g_builtin_names[i]) != 0) continue;
         if (!g_builtin_modules[i]) {
             switch (i) {
                 case 0: g_builtin_modules[i] = build_math_module(); break;
                 case 1: g_builtin_modules[i] = build_time_module(); break;
                 case 2: g_builtin_modules[i] = build_rand_module(); break;
-                default: g_builtin_modules[i] = build_agm_module(); break;
+                case 3: g_builtin_modules[i] = build_agm_module(); break;
+                default: g_builtin_modules[i] = build_native_module(); break;
             }
         }
         return g_builtin_modules[i];
@@ -809,7 +824,7 @@ AgmModule *agmt_builtin_module(const char *name) {
 
 /* Frees the builtin modules. It runs when the program is over. */
 void agmt_builtin_cleanup(void) {
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < 5; i++) {
         if (!g_builtin_modules[i]) continue;
         agmt_module_free(g_builtin_modules[i]);
         g_builtin_modules[i] = NULL;
