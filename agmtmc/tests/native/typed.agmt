@@ -1,0 +1,163 @@
+# The typed tier: every edge its registers and checks must get right.
+def divs(a, b):
+    print(a // b, a % b, a / b)
+
+def cmpf(a, b):
+    print(a < b, a <= b, a > b, a >= b, a == b, a != b)
+
+def cmpi(a, b):
+    print(a < b, a <= b, a > b, a >= b, a == b, a != b, a == b or a < b and not (a > b))
+
+def many(p, q, r, s, t, u):
+    a = p + 1
+    b = q + 2
+    c = r + 3
+    d = s + 4
+    e = t + 5
+    f = u + 6
+    g = a * b
+    h = c * d
+    i = e * f
+    j = g - h
+    k = h - i
+    l = i - g
+    m = j + k + l
+    n = 0
+    while n < 3:
+        print(a, b, c, d, e, f)
+        m = m + leaf(a, b) + leaf(c, d) + leaf(e, f) + g + h + i
+        n = n + 1
+    return m + a + b + c + d + e + f + g + h + i + j + k + l + n
+
+def leaf(x, y):
+    return x * y - x
+
+def floats(x):
+    a = x + 1.0
+    b = a * 2.0
+    c = b - x
+    d = c / 3.0
+    e = d + a
+    f = e * b
+    g = f - c
+    h = g / a
+    i = h + b
+    j = i * 0.5
+    k = j - d
+    l = k + e
+    m = l - f
+    n = m + g
+    o = n - h
+    p = o + i
+    q = p - j
+    r = q + k
+    print(half(r), half(a))
+    return a + b + c + d + e + f + g + h + i + j + k + l + m + n + o + p + q + r
+
+def half(v):
+    return v / 2.0
+
+def fib(n):
+    if n < 2:
+        return n
+    return fib(n - 1) + fib(n - 2)
+
+def fpow(x, n):
+    if n == 0:
+        return 1.0
+    return x * fpow(x, n - 1)
+
+def fill(xs, n):
+    for i in range(n):
+        xs.append(i * i - 7)
+
+def total(xs):
+    s = 0
+    for i in range(len(xs) - 1, -1, -1):
+        if i % 3 == 0:
+            continue
+        if xs[i] > 500:
+            continue
+        s += xs[i]
+    return s
+
+def fsum(xs):
+    return sum(xs)
+
+def show(flag):
+    print("flag", flag, 1 if flag else 2, not flag)
+
+# lists that stay in their function are released; the others must survive
+def scratch(n):
+    t = 0.0
+    k = 0
+    while k < n:
+        w = [1.0, 2.0]
+        w = [w[1], w[0] * 2.0, 2.0 * w[1]]
+        w.append(w[0])
+        t = t + sum(w) + float(len(w))
+        k = k + 1
+    return t
+
+def given():
+    r = [5, 6]
+    r.append(7)
+    return r
+
+def kept():
+    a = [1]
+    b = a
+    b.append(2)
+    return len(a) + b[1]
+
+divs(7, 2)
+divs(0 - 7, 2)
+divs(7, 0 - 2)
+divs(0 - 7, 0 - 2)
+divs(6, 0 - 1)
+cmpf(1.0, 2.0)
+cmpf(2.0, 2.0)
+cmpf(3.0, 2.0)
+cmpi(1, 2)
+cmpi(2, 2)
+cmpi(3, 2)
+print(many(1, 2, 3, 4, 5, 6))
+print(floats(2.5))
+print(fib(20), fpow(1.5, 10))
+
+xs = []
+fill(xs, 40)
+print(len(xs), xs[0], xs[-1], xs[len(xs) - 2], total(xs))
+xs[0] = 99
+xs[-2] = 100
+print(xs[0], xs[38])
+
+empty = []
+one = []
+one.append(0.25)
+i = 0
+while i < 0:
+    empty.append(1.0)
+    i = i + 1
+print(fsum(empty), fsum(one))
+print(fsum(empty) + 1.0, fsum(one) * 2.0)
+
+ws = [1.0, 2.0, 3.0]
+alias = ws
+alias.append(4.0)
+print(sum(ws), ws)
+
+show(True)
+show(False)
+k = 0
+for i in range(2, 20, 3):
+    if i == 14:
+        break
+    k = k * 10 + i
+print(k, i)
+assert k > 0
+print(float(k) * 0.5, 0.0 - 0.0, -2.5, -k, 100000000000 * 3)
+
+print(scratch(2000))
+g = given()
+print(g, g[2], kept())
