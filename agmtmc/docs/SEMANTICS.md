@@ -143,11 +143,13 @@ the same output, the same error messages and the same exit status. The
 differential suite under `tests/native/` checks this on every run, one
 program at a time, comparing the output, the errors and the status.
 
-Two things the native backend does not carry yet, and says so when it
-meets them: the parallel loops, and the statistics of the bytecode
-machine. A program that uses either is refused at build time with a
-message that names the feature, rather than built into something that
-would answer differently from the interpreter.
+One thing the native backend does not carry yet, and says so when it
+meets it: the statistics of the bytecode machine. The parallel loops are
+carried: the native backend rewrites a `parallel for` into a synthetic
+function and a call to the thread pool, and parallelises an independent
+`for` loop on its own. A program that uses the bytecode statistics is
+refused at build time with a message that names the feature, rather than
+built into something that would answer differently from the interpreter.
 
 ## 5. Memory
 

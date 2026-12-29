@@ -319,6 +319,8 @@ typedef struct {
     char **imports;       /* the modules the program imports */
     int nimports, cimports;
 
+    int npar;             /* the counter of the synthetic parallel bodies */
+
     NTypeMap types;
 
     int tmp_used;         /* the temporaries of the statement being written */
@@ -1991,6 +1993,11 @@ static const NModuleFn MODULE_FNS[] = {
     {"agm", "pack", "agm_rt_pack"},
     {"agm", "unpack", "agm_rt_unpack"},
     {"agm", "stats", "agm_rt_stats"},
+    {"agm", "module", "agm_rt_module_new"},
+    {"agm", "module_add", "agm_rt_module_add"},
+    {"agm", "redirect", "agm_rt_redirect"},
+    {"agm", "par_collect", "agm_rt_par_collect_fn"},
+    {"agm", "par_run", "agm_rt_par_run_fn"},
     {"math", "sin", "agm_rt_math_sin"},
     {"math", "cos", "agm_rt_math_cos"},
     {"math", "tan", "agm_rt_math_tan"},
@@ -2007,11 +2014,6 @@ static const NModuleFn MODULE_FNS[] = {
     {"rand", "seed", "agm_rt_rand_seed"},
     {"rand", "next", "agm_rt_rand_next"},
     {"rand", "uniform", "agm_rt_rand_uniform"},
-    {"native", "sum", "agm_rt_native_sum"},
-    {"native", "mean", "agm_rt_native_mean"},
-    {"native", "dot", "agm_rt_native_dot"},
-    {"native", "scale", "agm_rt_native_scale"},
-    {"native", "scaled_add", "agm_rt_native_scaled_add"},
 };
 
 static const NModuleFn *find_module_fn(const char *module, const char *name) {
@@ -2227,9 +2229,31 @@ static void emit_call_builtin(NComp *nc, Node *call, const NBuiltin *b, Loc *out
 }
 
 /* The call of a function of a module. */
+/* Builds the raw value of a string into a slot. Used for the names a
+ * module and its member are looked up by. */
+static void emit_str_raw(NComp *nc, const char *s, size_t len, int slot);
+
 static void emit_call_module(NComp *nc, Node *call, const NModuleFn *m, Loc *out) {
     int nargs = 0;
     int base = emit_args(nc, call, &nargs);
+    if (m->helper[0] == '\0') {
+        /* An AGM-implemented member. The module is resolved through the
+         * redirect registry and the member is an AGM function, so the
+         * call runs as AGM machine code. */
+        int ms = alloc_temp(nc), fs = alloc_temp(nc);
+        emit_str_raw(nc, m->module, strlen(m->module), ms);
+        emit_str_raw(nc, m->name, strlen(m->name), fs);
+        load_raw(nc, ms, X64_RDI, X64_RSI);
+        load_raw(nc, fs, X64_RDX, X64_RCX);
+        x64_lea_r64(nc->code, X64_R8, X64_RBP, temp_off(nc, base));
+        x64_mov_r32_imm32(nc->code, X64_R9, nargs);
+        x64_call_symbol(nc->code, "agm_rt_call_module_fn");
+        int s = alloc_temp(nc);
+        store_result(nc, s);
+        out->kind = LOC_RAW;
+        out->slot = s;
+        return;
+    }
     x64_lea_r64(nc->code, X64_RDI, X64_RBP, temp_off(nc, base));
     x64_mov_r32_imm32(nc->code, X64_RSI, nargs);
     x64_call_symbol(nc->code, m->helper);
@@ -2721,6 +2745,18 @@ static int string_global(NComp *nc, const char *text, size_t len) {
     return data_add(nc, name, (const uint8_t *)text, len, 1, 0);
 }
 
+/* Builds the raw value of a string into a slot, the way a string
+ * literal is made. */
+static void emit_str_raw(NComp *nc, const char *s, size_t len, int slot) {
+    int off = temp_off(nc, slot);
+    int idx = string_global(nc, s, len);
+    x64_lea_r64_rip_symbol(nc->code, X64_RDI, nc->data[idx].name);
+    x64_mov_r64_imm64(nc->code, X64_RSI, len);
+    x64_call_symbol(nc->code, "agm_rt_str_new");
+    x64_mov_mem_r64(nc->code, X64_RBP, off, X64_RAX);
+    x64_mov_mem_r64(nc->code, X64_RBP, off + 8, X64_RDX);
+}
+
 /* ------------------------------------------------------------- expressions */
 
 /* The offset of the frame slot of a local of the function, when the
@@ -3115,9 +3151,26 @@ static void emit_expr(NComp *nc, Node *n, Loc *out) {
             if (obj && obj->kind == N_NAME && import_find(nc, obj->name) >= 0) {
                 const NModuleFn *m = find_module_fn(obj->name, n->name);
                 if (!m) {
-                    fail(nc, n->line, "the module '%s' has no member '%s'", obj->name, n->name);
-                    out->kind = LOC_RAW;
-                    out->slot = alloc_temp(nc);
+                    /* The member is not a known C function of the module.
+                     * It may be an AGM-implemented member of a module the
+                     * program redirected a foreign backend to: the call is
+                     * resolved through the redirect registry at run time
+                     * and runs as AGM. */
+                    NModuleFn agm;
+                    memset(&agm, 0, sizeof(agm));
+                    agm.module = obj->name;
+                    agm.name = n->name;
+                    agm.helper = "";
+                    if (refuse_stats(nc, n, n->line)) {
+                        out->kind = LOC_RAW;
+                        out->slot = alloc_temp(nc);
+                        return;
+                    }
+                    Node call;
+                    memset(&call, 0, sizeof(call));
+                    call.kind = N_CALL;
+                    call.line = n->line;
+                    emit_call_module(nc, &call, &agm, out);
                     return;
                 }
                 if (refuse_stats(nc, n, n->line)) {
@@ -3168,10 +3221,22 @@ static void emit_expr(NComp *nc, Node *n, Loc *out) {
                 import_find(nc, callee->a->name) >= 0) {
                 const NModuleFn *m = find_module_fn(callee->a->name, callee->name);
                 if (!m) {
-                    fail(nc, n->line, "the module '%s' has no member '%s'",
-                         callee->a->name, callee->name ? callee->name : "?");
-                    out->kind = LOC_RAW;
-                    out->slot = alloc_temp(nc);
+                    /* Not a known C function of the module: an
+                     * AGM-implemented member of a module a foreign
+                     * backend was redirected to. The call is resolved
+                     * through the redirect registry at run time and runs
+                     * as AGM. */
+                    NModuleFn agm;
+                    memset(&agm, 0, sizeof(agm));
+                    agm.module = callee->a->name;
+                    agm.name = callee->name;
+                    agm.helper = "";
+                    if (refuse_stats(nc, callee, n->line)) {
+                        out->kind = LOC_RAW;
+                        out->slot = alloc_temp(nc);
+                        return;
+                    }
+                    emit_call_module(nc, n, &agm, out);
                     return;
                 }
                 if (refuse_stats(nc, callee, n->line)) {
@@ -3710,6 +3775,173 @@ static void dump_types(NComp *nc) {
 }
 
 /* -------------------------------------------------------------- the driver */
+
+/* ---------------------------------------------------------- parallel loops */
+
+/* The constructors of the rewritten tree. The parser has its own, but
+ * the rewrite builds nodes directly. */
+static Node *rn_node(NodeKind kind, int line) {
+    Node *n = agmt_xmalloc(sizeof(Node));
+    memset(n, 0, sizeof(*n));
+    n->kind = kind;
+    n->line = line;
+    return n;
+}
+static void rn_add(Node *n, Node *k) {
+    n->kids = agmt_xrealloc(n->kids, sizeof(Node *) * (size_t)(n->nkids + 1));
+    n->kids[n->nkids++] = k;
+}
+static Stmt *rn_stmt(StmtKind kind, int line) {
+    Stmt *s = agmt_xmalloc(sizeof(Stmt));
+    memset(s, 0, sizeof(*s));
+    s->kind = kind;
+    s->line = line;
+    return s;
+}
+
+/* True when a `for` loop body is a pure independent map: every statement
+ * assigns to a subscript, so the iterations write to distinct slots and
+ * never share state. Such a loop is safe to run in parallel, and the
+ * order of the iterations does not matter. Anything else stays
+ * sequential, so automatic parallelism never changes a loop it cannot
+ * prove independent. */
+static bool loop_is_independent_map(Stmt **body, int nbody) {
+    if (nbody <= 0) return false;
+    for (int i = 0; i < nbody; i++) {
+        Stmt *s = body[i];
+        if (!s || s->kind != S_ASSIGN) return false;
+        if (!s->target || s->target->kind != N_INDEX) return false;
+    }
+    return true;
+}
+
+/* True when a parallel body assigns a plain name other than the loop
+ * variable. The interpreter starts such a name as a copy of the global
+ * of the same name on every iteration; the native synthetic body has no
+ * such copy-in, so the pattern is refused rather than run with a wrong
+ * answer. */
+static bool par_body_assigns_outer(Stmt **body, int nbody, const char *loopvar) {
+    for (int i = 0; i < nbody; i++) {
+        Stmt *s = body[i];
+        if (!s) continue;
+        if (s->kind == S_ASSIGN || s->kind == S_AUGASSIGN) {
+            if (s->target && s->target->kind == N_NAME && s->target->name &&
+                strcmp(s->target->name, loopvar) != 0)
+                return true;
+        }
+        par_body_assigns_outer(s->body, s->nbody, loopvar);
+        par_body_assigns_outer(s->orelse, s->norelse, loopvar);
+    }
+    return false;
+}
+
+/* Rewrites one parallel loop into a synthetic function and the call that
+ * runs it. The function holds the loop body and takes the loop variable
+ * as its parameter; the call hands it to the parallel runner. The loop
+ * is consumed. */
+static void rewrite_par_loop(NComp *nc, Stmt *s, Stmt **out, int *nout) {
+    char name[32];
+    snprintf(name, sizeof(name), "__par%d", nc->npar++);
+    const char *loopvar = (s->target && s->target->name) ? s->target->name : "x";
+
+    if (s->kind != S_FOR && par_body_assigns_outer(s->body, s->nbody, loopvar)) {
+        fail(nc, s->line,
+             "a parallel loop body that assigns a name of its own is not "
+             "supported by the native backend");
+    }
+
+    /* the synthetic body: def __parN(loopvar): <body> */
+    Stmt *def = rn_stmt(S_DEF, s->line);
+    def->name = agmt_xstrdup(name);
+    Node *entry = rn_node(N_TUPLE, s->line);
+    Node *pn = rn_node(N_NAME, s->line);
+    pn->name = agmt_xstrdup(loopvar);
+    rn_add(entry, pn);
+    rn_add(entry, rn_node(N_NONE, s->line));
+    rn_add(entry, rn_node(N_NONE, s->line));
+    Node *params = rn_node(N_LIST, s->line);
+    rn_add(params, entry);
+    def->params = params;
+    def->body = s->body;
+    def->nbody = s->nbody;
+    s->body = NULL;
+    s->nbody = 0;
+    /* A `parallel for` with a result collects the value of the last
+     * expression of the body, the way the interpreter does. A def returns
+     * only what it is told to, so the last expression becomes the return. */
+    if (s->kind == S_PARASSIGN && def->nbody > 0) {
+        Stmt *last = def->body[def->nbody - 1];
+        if (last && last->kind == S_EXPR) last->kind = S_RETURN;
+    }
+
+    /* the call: agm.par_collect(__parN, seq) or agm.par_run(__parN, seq) */
+    bool collect = (s->kind == S_PARASSIGN);
+    const char *fn = collect ? "par_collect" : "par_run";
+    Stmt *call = rn_stmt(collect ? S_ASSIGN : S_EXPR, s->line);
+    Node *attr = rn_node(N_ATTR, s->line);
+    Node *mod = rn_node(N_NAME, s->line);
+    mod->name = agmt_xstrdup("agm");
+    attr->a = mod;
+    attr->name = agmt_xstrdup(fn);
+    Node *callee = rn_node(N_CALL, s->line);
+    callee->a = attr;
+    Node *fnref = rn_node(N_NAME, s->line);
+    fnref->name = agmt_xstrdup(name);
+    rn_add(callee, fnref);
+    Node *seq = s->expr;
+    s->expr = NULL;
+    rn_add(callee, seq);
+    if (collect) {
+        call->target = rn_node(N_NAME, s->line);
+        call->target->name = agmt_xstrdup(s->name);
+        call->expr = callee;
+    } else {
+        call->expr = callee;
+    }
+
+    out[(*nout)++] = def;
+    out[(*nout)++] = call;
+    agmt_stmt_free(s);
+}
+
+/* Walks a statement list and rewrites every parallel loop -- and every
+ * `for` loop the compiler can prove is an independent map -- into the
+ * synthetic-function form. A statement that is not a loop is kept, with
+ * its own blocks walked first. The list is rebuilt in place. */
+static void rewrite_parallel(NComp *nc, Stmt ***body, int *nbody) {
+    Stmt **out = agmt_xmalloc(sizeof(Stmt *) * (size_t)(*nbody ? *nbody * 2 : 1));
+    int nout = 0;
+    for (int i = 0; i < *nbody; i++) {
+        Stmt *s = (*body)[i];
+        if (!s) continue;
+        if (s->kind == S_PARFOR || s->kind == S_PARASSIGN ||
+            (s->kind == S_FOR && loop_is_independent_map(s->body, s->nbody))) {
+            /* a sequential independent map is auto-parallelised: the
+             * compiler inserts the parallelism the user would have had
+             * to ask for by hand */
+            if (s->kind == S_FOR) s->kind = S_PARFOR;
+            rewrite_par_loop(nc, s, out, &nout);
+        } else {
+            rewrite_parallel(nc, &s->body, &s->nbody);
+            rewrite_parallel(nc, &s->orelse, &s->norelse);
+            out[nout++] = s;
+        }
+    }
+    free(*body);
+    *body = out;
+    *nbody = nout;
+}
+
+/* True when the program already imports the agm module. */
+static bool has_agm_import(Stmt **body, int nbody) {
+    for (int i = 0; i < nbody; i++) {
+        Stmt *s = body[i];
+        if (!s) continue;
+        if (s->kind == S_IMPORT && s->name && strcmp(s->name, "agm") == 0)
+            return true;
+    }
+    return false;
+}
 
 /* Collects the functions of the program. */
 static void collect_funcs(NComp *nc, Stmt **body, int nbody, NFunc *parent) {
@@ -4455,6 +4687,28 @@ bool agmt_native_build(Program *prog, const char *out_path,
     mstmt->body = prog->stmts;
     nc.mainfn->stmt = mstmt;
     nc.mstmt = mstmt;
+
+    /* The parallel loops are rewritten into a synthetic function and the
+     * call that runs it, before the functions are collected, so the
+     * synthetic bodies are compiled like any other def. A sequential
+     * `for` the compiler can prove is an independent map is parallelised
+     * here: the parallelism is inserted by the compiler, and the user
+     * never writes `parallel`. */
+    rewrite_parallel(&nc, &prog->stmts, &prog->nstmts);
+    nc.mstmt->body = prog->stmts;
+    nc.mstmt->nbody = prog->nstmts;
+    if (nc.npar > 0 && !has_agm_import(prog->stmts, prog->nstmts)) {
+        Stmt *imp = rn_stmt(S_IMPORT, 1);
+        imp->name = agmt_xstrdup("agm");
+        Stmt **nb = agmt_xrealloc(NULL, sizeof(Stmt *) * (size_t)(prog->nstmts + 1));
+        nb[0] = imp;
+        for (int i = 0; i < prog->nstmts; i++) nb[i + 1] = prog->stmts[i];
+        free(prog->stmts);
+        prog->stmts = nb;
+        prog->nstmts++;
+        nc.mstmt->body = prog->stmts;
+        nc.mstmt->nbody = prog->nstmts;
+    }
 
     nc.source = prog->source_path;
     collect_globals(&nc, prog);

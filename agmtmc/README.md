@@ -86,32 +86,69 @@ and every temporary, and carries the full type inference, the checked
 arithmetic and the interpreter-compatible handling of unassigned locals
 and undefined globals.
 
-## Running library code on the native kernels
+## Redirecting a library's foreign calls to AGM
 
-The `native` module (`src/accel.c`) is the offloading surface for
-existing library code. A library such as NumPy or PyTorch is written in
-Python for its control flow but hands its buffers to a compiled backend
-(C, C++, CUDA) for the heavy maths. That backend is what this module
-replaces: the library's Python-level control flow runs unchanged inside
-AGM, and where it would call into C it calls a kernel here instead. The
-library is not translated, not rewritten, and not merely wrapped -- only
-the acceleration call is redirected, and the maths runs as native AGMtMC
-machine code.
+A library such as NumPy or PyTorch is written in Python for its control
+flow but hands its buffers to a compiled backend (C, C++, CUDA) for the
+heavy maths -- a matmul, a reduction, a convolution. AGMtMC runs the
+library's Python-level control flow unchanged, as AGM; only the calls
+that would go to another language are **redirected to AGM**, and the
+AGM implementations are written in **AGM, not C**. There is no fixed
+set of kernels: the library names the foreign module it imports, and
+registers an AGM function under each operation it needs.
 
 ```python
-import native
+import agm
 
-native.sum(xs)            # the sum of a list of numbers
-native.mean(xs)           # the mean of a list of numbers
-native.dot(a, b)          # the dot product of two lists of numbers
-native.scale(xs, k)       # xs[i] = xs[i] * k, in place
-native.scaled_add(a, b)   # a[i] = a[i] + b[i], in place
+# The AGM implementation of the operation the library would otherwise
+# hand to C. Written in AGM.
+def matmul_agm(a, b):
+    rows = a[0]; cols = b[1]; inner = a[1]
+    out = []
+    for _ in range(rows * cols):
+        out = out + [0.0]
+    for i in range(rows):
+        for j in range(cols):
+            s = 0.0
+            for k in range(inner):
+                s = s + a[2 + i * inner + k] * b[2 + k * cols + j]
+            out[i * cols + j] = s
+    return out
+
+# Assemble the AGM module that stands in for the foreign backend, and
+# redirect the library's import of that backend to it.
+backend = agm.module("linalg")
+backend = agm.module_add(backend, "matmul", matmul_agm)
+agm.redirect("linalg", backend)
+
+# The library: it imports its backend by name and calls matmul. The
+# import resolves through the redirect to the AGM module, so the call
+# runs as AGM.
+def library_matmul(a, b):
+    import linalg
+    return linalg.matmul(a, b)
 ```
 
-The kernels are plain C, so they are reachable from both tiers and the
-two agree on every answer. Offloading a reduction or a dot product to a
-kernel is several times faster than running the same loop in the
-interpreter, and the gain grows with the size of the buffer.
+The mechanism is general: `agm.module` builds an AGM module,
+`agm.module_add` attaches an AGM `def` to it, and `agm.redirect` maps a
+foreign module name to that AGM module. After the redirect, an
+`import <foreign>` resolves to the AGM module and every call to its
+members runs as AGM machine code. Any library can redirect its own
+foreign calls this way; nothing is precoded.
+
+## Automatic parallelism
+
+A `parallel for` loop runs its body once per item on the worker threads
+and, with a result, collects the value of the last expression of the
+body into a list in the order of the sequence. The parallelism is
+inserted by the compiler: a `for` loop whose body only writes to
+subscripts is an independent map, so the native backend rewrites it to
+the parallel form automatically -- the user writes a plain `for` and
+never types `parallel`. Loops the compiler cannot prove independent
+stay sequential, and a loop too small to pay for a thread runs in one,
+so automatic parallelism never cuts the speed of a loop that would not
+benefit. The interpreter runs the same loops on its own workers, and
+the two tiers agree on every answer.
 
 ## The reader
 
@@ -163,17 +200,22 @@ It is worth being clear about the edges:
   obligation ahead of time the way a compiler in the style of Rattle does.
 * **The ahead-of-time path writes machine code.** A native AGMtMC
   program skips the lexer, the parser and the compiler, and runs as
-  machine code: no bytecode machine takes part in the run. Two features
-  are not in it yet, and it refuses a program that uses them rather than
-  answering differently from the interpreter: the parallel loops, and the
-  statistics of the bytecode machine.
+  machine code: no bytecode machine takes part in the run. One feature
+  is not in it yet, and it refuses a program that uses it rather than
+  answering differently from the interpreter: the statistics of the
+  bytecode machine. The parallel loops are in it: the native backend
+  rewrites a `parallel for` into a synthetic function and a call to the
+  thread pool, and parallelises an independent `for` loop on its own.
 * **The typed tier is a subset, not a guess.** It compiles only a
   program whose every value has one static type, and refuses anything
   outside that subset; it never guesses a type. The general tier
   writes every other program, with the same answers as the interpreter.
 * **A `parallel for` loop copies the globals it reads.** A name that the
   body writes to is local to the iteration, unless the body declares it
-  `global`. There is no synchronised reduction.
+  `global`. There is no synchronised reduction. The interpreter does
+  this copy-in on every iteration; the native backend runs the same
+  loops but refuses a body that assigns a name of its own, rather than
+  answer differently.
 
 ## The tests
 

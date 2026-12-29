@@ -15,7 +15,7 @@ BIN     := $(ROOT)/bin/agmtmc
 
 CORE_SRC := src/aot.c src/value.c src/arith.c src/lexer.c src/parser.c src/compile.c \
             src/vm.c src/contract.c src/rls.c src/modules.c src/ad.c src/wave.c src/ast.c \
-            src/tier.c src/native.c src/native_fast.c src/x64.c src/native_elf.c src/accel.c
+            src/tier.c src/native.c src/native_fast.c src/x64.c src/native_elf.c
 CORE_OBJ := $(patsubst src/%.c,$(BUILD)/%.o,$(CORE_SRC))
 
 # Runtime pieces linked into natively compiled AGMtMC programs.
@@ -27,7 +27,7 @@ RUNTIME := $(ROOT)/lib/libagmtmc_rt.a
 # The native backend needs a runtime library that the generated program
 # loads when it starts. It is built from the sources of AGMtMC itself.
 NATIVE_RT_SRC := src/value.c src/arith.c src/vm.c src/contract.c src/rls.c \
-                 src/modules.c src/ad.c src/wave.c src/ast.c src/tier.c src/native_rt.c src/accel.c
+                 src/modules.c src/ad.c src/wave.c src/ast.c src/tier.c src/native_rt.c
 RUNTIME_SO := $(ROOT)/lib/libagmtmc_rt.so
 
 .PHONY: all clean test bench check runtime runtime-so

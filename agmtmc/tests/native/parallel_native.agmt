@@ -1,0 +1,46 @@
+# The parallel loops of the native backend.
+#
+# A `parallel for` runs its body once per item, on the worker threads,
+# and a `parallel for` with a result collects the value of the last
+# expression of the body into a list, in the order of the sequence. The
+# native backend rewrites the loop into a synthetic function and a call
+# to the parallel runner; the interpreter runs the same loop on its own
+# workers. Both must agree.
+
+import agm
+
+# --- a `parallel for` with a result: the body is a pure expression ----
+squares = parallel for i in range(8):
+    i * i
+assert len(squares) == 8
+assert squares[0] == 0
+assert squares[7] == 49
+
+# --- the body reads a name of the module -------------------------------
+base = 100
+shifted = parallel for i in range(4):
+    base + i
+assert shifted[0] == 100
+assert shifted[3] == 103
+
+# --- a `parallel for` without a result runs the body ------------------
+flags = [0] * 4
+parallel for i in range(4):
+    flags[i] = 1
+assert flags[0] == 1
+assert flags[3] == 1
+
+# --- the compiler parallelises an independent map on its own ----------
+# A `for` loop whose body only writes to subscripts is an independent
+# map: the iterations do not share state, so the compiler inserts the
+# parallelism. The user writes a plain `for`; the parallelism is added.
+n = 200
+out = [0.0] * n
+for i in range(n):
+    out[i] = i * i
+total = 0
+for v in out:
+    total = total + v
+assert total == (n - 1) * n * (2 * n - 1) / 6
+
+print("parallel native: ok")

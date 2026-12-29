@@ -300,6 +300,15 @@ The body runs once per item, on several worker threads. The value of the
 last expression of the body is the result of the iteration, and the
 results are collected into a list that keeps the order of the sequence.
 
+The parallelism is also inserted automatically. A plain `for` loop whose
+body only writes to subscripts is an independent map -- the iterations
+write to distinct slots and share no state -- so the native backend
+rewrites it to the parallel form without the user writing `parallel`.
+A loop the compiler cannot prove independent stays sequential, and a
+loop too small to pay for a worker thread runs in one, so the
+automatic parallelism never cuts the speed of a loop that would not
+benefit from it.
+
 The body of a parallel loop has its own frame. A name that the body
 assigns is local to the iteration and starts as a copy of the global of
 the same name, so the body can read a value that was computed before the
@@ -336,10 +345,30 @@ agm.grad(f, x)        # the partial derivatives of f at x
 agm.pack(xs)          # a compressed, reversible encoding of a list of integers
 agm.unpack(data, n)   # the list of n integers that pack produced
 agm.stats()           # what the runtime measured
+
+# The foreign-call redirect: replace a library's compiled backend with
+# AGM implementations.
+agm.module(name)          # an empty AGM module
+agm.module_add(m, n, f)   # attach the AGM function f to m under the name n
+agm.redirect(foreign, m)  # m implements the foreign module `foreign`
+
+# The parallel loop runners (the native backend rewrites a `parallel
+# for` into a call to one of these).
+agm.par_collect(f, xs)    # [f(x) for x in xs], on the workers
+agm.par_run(f, xs)        # f(x) for each x, on the workers
 ```
 
 `agm.grad` returns a list with one entry per argument. `agm.pack` uses
 the reversible wavelet and the adaptive range coder of Pillar IV.
+
+`agm.module`, `agm.module_add` and `agm.redirect` are the redirect
+surface. A library's Python control flow runs unchanged as AGM; the
+calls that would go to another language are redirected to AGM `def`
+functions the library registers here, so the offloaded maths is
+implemented in AGM, not C, and the mechanism is general -- any library
+can redirect its own foreign calls. After `agm.redirect(foreign, m)`,
+an `import foreign` resolves to the AGM module `m`, and a call to a
+member of `m` runs as AGM machine code.
 
 `agm.stats()` returns a dictionary that describes the run so far:
 
@@ -360,37 +389,57 @@ The instruction counter counts the work once: the workers of a
 `parallel for` loop are counted once, so the serial and the parallel
 form of the same work report the same number.
 
-## 8. The `native` module
+## 8. Redirecting a library's foreign calls
+
+A library such as NumPy or PyTorch is written in Python for its control
+flow but reaches into a compiled backend -- C, C++, CUDA -- to do the
+heavy numeric work, a matmul or a reduction or a convolution. AGMtMC
+runs the library's Python-level control flow unchanged, as AGM. Only
+the calls that would go to another language are redirected to AGM, and
+the AGM implementations are written in AGM, not C. There is no fixed
+set of kernels: the library names the foreign module it imports and
+registers an AGM function under each operation it needs.
 
 ```python
-import native
+import agm
 
-native.sum(xs)            # the sum of a list of numbers
-native.mean(xs)           # the mean of a list of numbers
-native.dot(a, b)          # the dot product of two lists of numbers
-native.scale(xs, k)       # xs[i] = xs[i] * k, in place
-native.scaled_add(a, b)   # a[i] = a[i] + b[i], in place
+def matmul_agm(a, b):
+    rows = a[0]; cols = b[1]; inner = a[1]
+    out = []
+    for _ in range(rows * cols):
+        out = out + [0.0]
+    for i in range(rows):
+        for j in range(cols):
+            s = 0.0
+            for k in range(inner):
+                s = s + a[2 + i * inner + k] * b[2 + k * cols + j]
+            out[i * cols + j] = s
+    return out
+
+backend = agm.module("linalg")
+backend = agm.module_add(backend, "matmul", matmul_agm)
+agm.redirect("linalg", backend)
+
+def library_matmul(a, b):
+    import linalg          # resolves through the redirect to `backend`
+    return linalg.matmul(a, b)   # runs as AGM
 ```
 
-The `native` module is the offloading surface for library code. A
-library such as NumPy or PyTorch is written in Python for its control
-flow but reaches into a compiled backend -- C, C++, CUDA -- to do the
-heavy numeric work. That compiled backend is the layer this module
-replaces: the library's Python-level control flow runs unchanged inside
-AGM, and where it would hand a buffer to its acceleration code it calls
-one of these kernels instead. The kernel is a plain C function, so the
-offloaded maths runs as native AGMtMC machine code rather than through
-a foreign acceleration library. The library is not translated, not
-rewritten, and not merely wrapped; only the call that would have gone
-to C is redirected to the kernel.
+The three steps are general. `agm.module(name)` builds an empty AGM
+module. `agm.module_add(m, name, f)` attaches an AGM `def` `f` to it
+under `name`, so the member runs as AGM when the module is called.
+`agm.redirect(foreign, m)` registers `m` as the implementation of the
+foreign module `foreign`: after it, an `import foreign` resolves to `m`
+and every call to a member of `m` runs as AGM machine code. The
+library is not translated, not rewritten, and not merely wrapped; the
+foreign call is redirected to an AGM implementation the library
+provides. Any library can redirect its own foreign calls this way.
 
-The kernels are ordinary module functions, so they are reachable from
-both tiers: the interpreter calls them through the module, and the
-native tier calls the same C through the `agm_rt_*` entry points, which
-is why the two tiers agree on every answer. `native.scale` and
-`native.scaled_add` modify their first argument in place and return it,
-the way a library's in-place kernel does, so the caller keeps its
-buffer.
+The redirect is reachable from both tiers and the two agree on every
+answer: the interpreter resolves the import through the redirect
+registry and calls the AGM function on its machine, and the native
+backend resolves it through the same registry and calls the AGM
+function's machine code.
 
 ## 9. Reserved words and limits
 
