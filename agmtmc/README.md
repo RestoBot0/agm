@@ -67,12 +67,16 @@ agmtmc version
 `agmtmc build` first tries the **typed tier** (`src/native_fast.c`):
 when every value has one static type (int, float, bool, list of int or
 of float), locals live in registers, nothing is boxed, and integer
-overflow and list bounds are still checked. Anything else (strings as
-values, dictionaries, closures, contracts, default arguments, module
-imports, functions reading globals, a name that may be read before it
-is assigned) is refused, and the **general tier** takes it. Refusing is
-always safe; guessing a type never is. `AGMT_NO_FAST=1` forces the
-general tier; `AGMT_DUMP_TYPES=1` says why a program was refused.
+overflow and list bounds are still checked. A `parallel for` loop is
+carried here too: the tier lifts the body into a synthetic function and
+runs it on the worker threads, the way the general tier does, so a typed
+program keeps its speed. Anything else (strings as values, dictionaries,
+closures, contracts, default arguments, module imports, functions reading
+globals, a name that may be read before it is assigned, or a parallel
+body the tier cannot prove safe) is refused, and the **general tier**
+takes it. Refusing is always safe; guessing a type never is.
+`AGMT_NO_FAST=1` forces the general tier; `AGMT_DUMP_TYPES=1` says why a
+program was refused.
 
 Typed programs are written into a static host (`lib/agmstub`, built by
 `make runtime`; `AGMT_NO_STATIC=1` to skip), so they start without a
@@ -140,15 +144,16 @@ foreign calls this way; nothing is precoded.
 
 A `parallel for` loop runs its body once per item on the worker threads
 and, with a result, collects the value of the last expression of the
-body into a list in the order of the sequence. The parallelism is
-inserted by the compiler: a `for` loop whose body only writes to
-subscripts is an independent map, so the native backend rewrites it to
-the parallel form automatically -- the user writes a plain `for` and
-never types `parallel`. Loops the compiler cannot prove independent
-stay sequential, and a loop too small to pay for a thread runs in one,
-so automatic parallelism never cuts the speed of a loop that would not
-benefit. The interpreter runs the same loops on its own workers, and
-the two tiers agree on every answer.
+body into a list in the order of the sequence. Both native tiers carry
+it: the typed tier lifts the body into a synthetic function and runs it
+on the worker threads; the general tier does the same and also inserts
+the parallelism automatically -- a `for` loop whose body only writes to
+subscripts is an independent map, so it is rewritten to the parallel
+form without the user typing `parallel`. Loops the compiler cannot
+prove independent stay sequential, and a loop too small to pay for a
+thread runs in one, so automatic parallelism never cuts the speed of a
+loop that would not benefit. The interpreter runs the same loops on its
+own workers, and the tiers agree on every answer.
 
 ## The reader
 

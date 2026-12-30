@@ -829,6 +829,180 @@ AgmRaw agm_rt_par_run(AgmRaw fn, AgmRaw items) {
     return to_raw(agm_nil());
 }
 
+/* ---------------------------------------------------- fast-tier parallel loops
+ *
+ * The typed (fast) tier compiles a parallel-loop body into a plain machine
+ * function with the usual register calling convention -- arguments in the
+ * argument registers, the result in rax (integer) or xmm0 (float) -- not
+ * the value ABI the interpreter uses. The adapter below calls such a
+ * function and packs its result into an AgmRaw, so a fast-tier parallel
+ * loop runs on the same worker pool as the general tier's. */
+
+typedef long (*RtFastFn)(long, long, long, long, long, long);
+typedef double (*RtFastFnF)(long, long, long, long, long, long);
+
+/* Packs the result of one fast-tier worker call. The arguments are the
+ * raw payloads of the worker's parameters: the first is the item, the
+ * rest are the captured values. The tag says how the worker returns, and
+ * the call is made through the matching function-pointer type, so the
+ * result comes back in the register the convention puts it in: rax for an
+ * integer, xmm0 for a float. */
+static AgmRaw rt_fast_pack(void *fvp, AgmRaw *args, int tag) {
+    AgmRaw out;
+    if (tag == NT_FLOAT) {
+        RtFastFnF fn = (RtFastFnF)fvp;
+        union { double d; unsigned long long u; } r;
+        r.d = fn((long)args[0].p, (long)args[1].p, (long)args[2].p,
+                 (long)args[3].p, (long)args[4].p, (long)args[5].p);
+        out.p = r.u;
+        out.t = NT_FLOAT;
+    } else {
+        RtFastFn fn = (RtFastFn)fvp;
+        out.p = (uint64_t)fn((long)args[0].p, (long)args[1].p, (long)args[2].p,
+                            (long)args[3].p, (long)args[4].p, (long)args[5].p);
+        out.t = NT_INT;
+    }
+    return out;
+}
+
+typedef struct {
+    void *fn;
+    int tag;
+    int ncap;
+    AgmRaw *caps;
+    AgmRaw *items;
+    size_t start, end;
+    AgmRaw *results;   /* NULL when the results are not collected */
+} RtFastTask;
+
+static void *rt_fast_worker(void *p) {
+    RtFastTask *t = (RtFastTask *)p;
+    for (size_t i = t->start; i < t->end; i++) {
+        AgmRaw arg[6];
+        arg[0] = t->items[i];
+        for (int j = 0; j < t->ncap && j < 5; j++) arg[j + 1] = t->caps[j];
+        AgmRaw res = rt_fast_pack(t->fn, arg, t->tag);
+        if (t->results) t->results[i] = res;
+        else agm_release(from_raw(res));
+    }
+    return NULL;
+}
+
+/* Builds the item list of a fast-tier parallel loop: start, start+1, ... */
+static AgmRaw *rt_fast_items(long start, long n) {
+    size_t nn = (size_t)(n > 0 ? n : 0);
+    AgmRaw *items = agmt_xmalloc(sizeof(AgmRaw) * (nn ? nn : 1));
+    for (size_t i = 0; i < nn; i++) {
+        items[i].p = (uint64_t)(start + (long)i);
+        items[i].t = NT_INT;
+    }
+    return items;
+}
+
+/* Runs a fast-tier parallel loop, collecting each iteration's value. */
+AgmRaw agm_rt_par_collect_fast(void *ap) {
+    AgmParFastArgs *a = (AgmParFastArgs *)ap;
+    void *fn = a->fn;
+    int tag = a->tag;
+    long n = a->n;
+    int ncap = a->ncap;
+    AgmValue out = agm_list();
+    if (n <= 0) return to_raw(out);
+    size_t nn = (size_t)n;
+
+    AgmRaw *items = rt_fast_items(a->start, n);
+    int nt = rt_par_workers(nn);
+    if (nt <= 1) {
+        for (size_t i = 0; i < nn; i++) {
+            AgmRaw arg[6];
+            arg[0] = items[i];
+            for (int j = 0; j < ncap && j < 5; j++) arg[j + 1] = a->caps[j];
+            AgmRaw res = rt_fast_pack(fn, arg, tag);
+            agm_list_append(out, from_raw(res));
+            agm_release(from_raw(res));
+        }
+        free(items);
+        return to_raw(out);
+    }
+
+    AgmRaw *slots = agmt_xmalloc(sizeof(AgmRaw) * nn);
+    for (size_t i = 0; i < nn; i++) slots[i] = to_raw(agm_nil());
+    RtFastTask *tasks = agmt_xmalloc(sizeof(RtFastTask) * (size_t)nt);
+    pthread_t *tids = agmt_xmalloc(sizeof(pthread_t) * (size_t)nt);
+    size_t chunk = (nn + (size_t)nt - 1) / (size_t)nt;
+    for (int t = 0; t < nt; t++) {
+        tasks[t].fn = fn;
+        tasks[t].tag = tag;
+        tasks[t].ncap = ncap;
+        tasks[t].caps = a->caps;
+        tasks[t].items = items;
+        tasks[t].start = (size_t)t * chunk;
+        tasks[t].end = tasks[t].start + chunk;
+        if (tasks[t].end > nn) tasks[t].end = nn;
+        tasks[t].results = slots;
+        if (pthread_create(&tids[t], NULL, rt_fast_worker, &tasks[t]) != 0) {
+            tasks[t].start = 0; tasks[t].end = 0; tasks[t].results = NULL;
+            nt = t;
+            break;
+        }
+    }
+    for (int t = 0; t < nt; t++) pthread_join(tids[t], NULL);
+    for (size_t i = 0; i < nn; i++) {
+        agm_list_append(out, from_raw(slots[i]));
+        agm_release(from_raw(slots[i]));
+    }
+    free(slots); free(tasks); free(tids); free(items);
+    return to_raw(out);
+}
+
+/* Runs a fast-tier parallel loop, discarding each iteration's value. */
+AgmRaw agm_rt_par_run_fast(void *ap) {
+    AgmParFastArgs *a = (AgmParFastArgs *)ap;
+    void *fn = a->fn;
+    int tag = a->tag;
+    long n = a->n;
+    int ncap = a->ncap;
+    if (n <= 0) return to_raw(agm_nil());
+    size_t nn = (size_t)n;
+
+    AgmRaw *items = rt_fast_items(a->start, n);
+    int nt = rt_par_workers(nn);
+    if (nt <= 1) {
+        for (size_t i = 0; i < nn; i++) {
+            AgmRaw arg[6];
+            arg[0] = items[i];
+            for (int j = 0; j < ncap && j < 5; j++) arg[j + 1] = a->caps[j];
+            AgmRaw res = rt_fast_pack(fn, arg, tag);
+            agm_release(from_raw(res));
+        }
+        free(items);
+        return to_raw(agm_nil());
+    }
+
+    RtFastTask *tasks = agmt_xmalloc(sizeof(RtFastTask) * (size_t)nt);
+    pthread_t *tids = agmt_xmalloc(sizeof(pthread_t) * (size_t)nt);
+    size_t chunk = (nn + (size_t)nt - 1) / (size_t)nt;
+    for (int t = 0; t < nt; t++) {
+        tasks[t].fn = fn;
+        tasks[t].tag = tag;
+        tasks[t].ncap = ncap;
+        tasks[t].caps = a->caps;
+        tasks[t].items = items;
+        tasks[t].start = (size_t)t * chunk;
+        tasks[t].end = tasks[t].start + chunk;
+        if (tasks[t].end > nn) tasks[t].end = nn;
+        tasks[t].results = NULL;
+        if (pthread_create(&tids[t], NULL, rt_fast_worker, &tasks[t]) != 0) {
+            tasks[t].start = 0; tasks[t].end = 0;
+            nt = t;
+            break;
+        }
+    }
+    for (int t = 0; t < nt; t++) pthread_join(tids[t], NULL);
+    free(tasks); free(tids); free(items);
+    return to_raw(agm_nil());
+}
+
 /* The entry points of the parallel loops, called by the native code of a
  * `parallel for`. The body is the first argument, the sequence the
  * second. */

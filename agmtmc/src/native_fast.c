@@ -206,6 +206,29 @@ static T ty_call(C *c, Node *n) {
         list_takes(c, l, ty(c, n->kids[0]));
         return T_VOID;
     }
+    /* the synthetic call of a rewritten parallel loop: the first argument
+     * is the worker's name (a function, not a local), the next two are the
+     * start and the count, and the rest are the captured values. The
+     * worker's parameters take their types from the call: the loop variable
+     * is always an integer, and each capture takes the type of its argument. */
+    if (f->kind == N_NAME &&
+        (strcmp(f->name, "__agm_par_collect") == 0 ||
+         strcmp(f->name, "__agm_par_run") == 0)) {
+        if (n->nkids < 3 || n->kids[0]->kind != N_NAME) no(c, "a parallel call");
+        if (ty(c, n->kids[1]) != T_INT) no(c, "a non-integer start");
+        if (ty(c, n->kids[2]) != T_INT) no(c, "a non-integer count");
+        Fn *w = user_fn(c, n->kids[0]->name);
+        if (w) {
+            set(c, &w->v[0].t, T_INT);
+            for (int i = 3; i < n->nkids; i++)
+                flow(c, &w->v[i - 2].t, n->kids[i]);
+        }
+        T lt = T_LIST;
+        if (w && w->ret == T_INT) lt = T_LISTI;
+        else if (w && (w->ret == T_FLOAT || w->ret == T_SUM)) lt = T_LISTF;
+        for (int i = 3; i < n->nkids; i++) (void)ty(c, n->kids[i]);
+        return strcmp(f->name, "__agm_par_collect") == 0 ? lt : T_VOID;
+    }
     if (f->kind != N_NAME) no(c, "a method or computed call");
     if (var_index(c->cur, f->name) >= 0) no(c, "a call through a variable");
     Fn *u = user_fn(c, f->name);
@@ -398,7 +421,12 @@ static void da_expr(C *c, Node *n, uint64_t have) {
     }
     if (n->kind == N_CALL) {
         if (n->a->kind == N_ATTR) da_expr(c, n->a->a, have);
-        for (int i = 0; i < n->nkids; i++) da_expr(c, n->kids[i], have);
+        /* the worker name of a rewritten parallel loop is a function, not
+         * a local: it is not a value to have assigned */
+        int skip = (n->a->kind == N_NAME &&
+            (strcmp(n->a->name, "__agm_par_collect") == 0 ||
+             strcmp(n->a->name, "__agm_par_run") == 0)) ? 1 : 0;
+        for (int i = skip; i < n->nkids; i++) da_expr(c, n->kids[i], have);
         return;
     }
     da_expr(c, n->a, have);
@@ -1134,6 +1162,55 @@ static void print(C *c, Node *n) {
     c->depth = base;
 }
 
+/* Emits the call of a rewritten parallel loop. The arguments are laid out
+ * in the AgmParFastArgs shape on the stack and the runner is called with
+ * their address; for a collected loop the list of results comes back in
+ * rax, which the caller stores as the value of the assignment. */
+static void emit_par_call(C *c, Node *n, int collect) {
+    Fn *u = user_fn(c, n->kids[0]->name);
+    if (!u) no(c, "a parallel worker that is not a function");
+    if (collect && u->ret != T_INT && u->ret != T_FLOAT && u->ret != T_SUM)
+        no(c, "a parallel loop that returns a value the runner cannot carry");
+    int tag = (u->ret == T_INT) ? NT_INT : NT_FLOAT;
+    int ncap = n->nkids - 3;
+    if (ncap > 5) no(c, "a parallel loop with too many captured values");
+
+    /* The arguments are laid out as an AgmParFastArgs on the stack. The
+     * temp slots run downwards from the base, so the base pointer is the
+     * lowest slot: the fields then climb back up through slots that are all
+     * below the locals, and `spill` cannot reach them. */
+    int nb = 5 + 2 * ncap;
+    int base = temp(c, nb);
+    int o = toff(c, base + nb - 1);
+    x64_lea_r64_rip_label(c->c, X64_RAX, u->label);
+    store(c, o, X64_RAX);                       /* fn */
+    x64_mov_m64_imm32(c->c, X64_RBP, o + 8, (uint32_t)tag);
+    ev(c, n->kids[1]);
+    store(c, o + 16, X64_RAX);                  /* start */
+    ev(c, n->kids[2]);
+    store(c, o + 24, X64_RAX);                  /* count */
+    x64_mov_m64_imm32(c->c, X64_RBP, o + 32, (uint32_t)ncap);
+    for (int i = 0; i < ncap; i++) {
+        Node *cap = n->kids[3 + i];
+        T ct = ty(c, cap);
+        int co = o + 40 + 16 * i;
+        ev(c, cap);
+        if (ct == T_FLOAT || ct == T_SUM) {
+            x64_movsd_mem_xmm(c->c, X64_RBP, co, 0);
+            x64_mov_m64_imm32(c->c, X64_RBP, co + 8, NT_FLOAT);
+        } else {
+            store(c, co, X64_RAX);
+            x64_mov_m64_imm32(c->c, X64_RBP, co + 8,
+                ct == T_BOOL ? NT_BOOL : is_list(ct) ? NT_LIST : NT_INT);
+        }
+    }
+    spill(c);
+    x64_lea_r64(c->c, X64_RDI, X64_RBP, o);
+    rt(c, collect ? "agm_rt_par_collect_fast" : "agm_rt_par_run_fast");
+    reload(c);
+    c->depth = base;
+}
+
 static void ev_call(C *c, Node *n) {
     Node *f = n->a;
     if (f->kind == N_ATTR) {
@@ -1152,6 +1229,12 @@ static void ev_call(C *c, Node *n) {
         keep(c, vt, toff(c, t));
         append(c, l, toff(c, t), vt);
         c->depth = t;
+        return;
+    }
+    if (f->kind == N_NAME &&
+        (strcmp(f->name, "__agm_par_collect") == 0 ||
+         strcmp(f->name, "__agm_par_run") == 0)) {
+        emit_par_call(c, n, strcmp(f->name, "__agm_par_collect") == 0);
         return;
     }
     Fn *u = user_fn(c, f->name);
@@ -2101,7 +2184,7 @@ static void function(C *c, Fn *f, const char *source) {
 #define SLOT 1048576u
 static const char *const STUB_SYMS[] = { "agm_rt_print", "agm_rt_str_new", "agm_rt_list_new",
     "agm_rt_list_append", "agm_release", "agm_rt_set_path", "agm_rt_exit", "agm_rt_fail_arith",
-    "agm_rt_fail_msg", "agm_rt_fail_at" };
+    "agm_rt_fail_msg", "agm_rt_fail_at", "agm_rt_par_collect_fast", "agm_rt_par_run_fast" };
 #define NSYM ((int)(sizeof(STUB_SYMS) / sizeof(STUB_SYMS[0])))
 
 /* Writes the code into a copy of the static host. 0: not possible here. */
@@ -2153,9 +2236,353 @@ static int write_static(C *c, const int *tramp, const char *out) {
     return ok;
 }
 
+/* ------------------------------------------------------- parallel rewrite
+ *
+ * The typed tier runs a parallel loop by lifting its body into a
+ * synthetic function and handing it to the thread pool. The body becomes
+ * a plain machine function -- the tier's usual register convention, with
+ * the result in rax or xmm0 -- and the runner in the runtime library
+ * spawns the workers and calls it through a small adapter. A loop the
+ * tier cannot prove safe is left as it is; the tier then refuses it and
+ * the general backend takes the program instead, so nothing is guessed.
+ */
+
+static Node *fnode(NodeKind k, int line) {
+    Node *n = agmt_xmalloc(sizeof(Node));
+    memset(n, 0, sizeof(*n));
+    n->kind = k;
+    n->line = line;
+    return n;
+}
+
+static Stmt *fstmt(StmtKind k, int line) {
+    Stmt *s = agmt_xmalloc(sizeof(Stmt));
+    memset(s, 0, sizeof(*s));
+    s->kind = k;
+    s->line = line;
+    return s;
+}
+
+/* A deep copy of a statement, so the rewrite can lift a parallel loop's
+ * body into a synthetic function without disturbing the original tree. */
+static Stmt *stmt_clone(Stmt *s) {
+    Stmt *n = agmt_xmalloc(sizeof(Stmt));
+    *n = *s;
+    n->name = s->name ? agmt_xstrdup(s->name) : NULL;
+    n->expr = s->expr ? agmt_node_clone(s->expr) : NULL;
+    n->expr2 = s->expr2 ? agmt_node_clone(s->expr2) : NULL;
+    n->target = s->target ? agmt_node_clone(s->target) : NULL;
+    n->params = s->params ? agmt_node_clone(s->params) : NULL;
+    n->ret_type = s->ret_type ? agmt_node_clone(s->ret_type) : NULL;
+    n->requires = s->requires ? agmt_node_clone(s->requires) : NULL;
+    n->ensures = s->ensures ? agmt_node_clone(s->ensures) : NULL;
+    n->requires_src = s->requires_src ? agmt_xstrdup(s->requires_src) : NULL;
+    n->ensures_src = s->ensures_src ? agmt_xstrdup(s->ensures_src) : NULL;
+    if (s->body) {
+        n->body = agmt_xmalloc(sizeof(Stmt *) * (size_t)(s->nbody ? s->nbody : 1));
+        for (int i = 0; i < s->nbody; i++) n->body[i] = stmt_clone(s->body[i]);
+    }
+    if (s->orelse) {
+        n->orelse = agmt_xmalloc(sizeof(Stmt *) * (size_t)(s->norelse ? s->norelse : 1));
+        for (int i = 0; i < s->norelse; i++) n->orelse[i] = stmt_clone(s->orelse[i]);
+    }
+    return n;
+}
+
+static void fadd(Node *n, Node *k) {
+    n->kids = agmt_xrealloc(n->kids, sizeof(Node *) * (size_t)(n->nkids + 1));
+    n->kids[n->nkids++] = k;
+}
+
+/* A small ordered set of name strings. The names are copied, so the set
+ * stays valid even after the statements that carried them are consumed. */
+typedef struct { char **items; int n, cap; } NameSet;
+
+static void ns_add(NameSet *s, const char *name) {
+    for (int i = 0; i < s->n; i++)
+        if (strcmp(s->items[i], name) == 0) return;
+    if (s->n == s->cap) {
+        s->cap = s->cap ? s->cap * 2 : 8;
+        s->items = agmt_xrealloc(s->items, sizeof(char *) * (size_t)s->cap);
+    }
+    s->items[s->n++] = agmt_xstrdup(name);
+}
+
+static int ns_has(NameSet *s, const char *name) {
+    for (int i = 0; i < s->n; i++)
+        if (strcmp(s->items[i], name) == 0) return 1;
+    return 0;
+}
+
+static void ns_free(NameSet *s) {
+    for (int i = 0; i < s->n; i++) free(s->items[i]);
+    free(s->items);
+    s->items = NULL;
+    s->n = s->cap = 0;
+}
+
+static int is_builtin_name(const char *name) {
+    static const char *const B[] = { "print", "len", "float", "int", "sum", "range" };
+    for (int i = 0; i < 6; i++)
+        if (strcmp(name, B[i]) == 0) return 1;
+    return 0;
+}
+
+/* The name of a synthetic parallel worker. */
+static int is_synthetic_par(const char *name) {
+    size_t n = strlen(name);
+    if (n <= 9 || strncmp(name, "__agm_par", 9) != 0) return 0;
+    for (size_t i = 9; i < n; i++)
+        if (name[i] < '0' || name[i] > '9') return 0;
+    return 1;
+}
+
+/* Collects the names the module binds: the variables assigned at module
+ * scope and the functions defined there. It walks control flow but never
+ * a nested def, whose names belong to that function alone. */
+static void collect_module_names(Stmt **body, int n, NameSet *vars, NameSet *funcs) {
+    for (int i = 0; i < n; i++) {
+        Stmt *s = body[i];
+        if (!s) continue;
+        if (s->kind == S_DEF) { ns_add(funcs, s->name); continue; }
+        if (s->kind == S_ASSIGN && s->target && s->target->kind == N_NAME)
+            ns_add(vars, s->target->name);
+        if (s->kind == S_AUGASSIGN && s->target && s->target->kind == N_NAME)
+            ns_add(vars, s->target->name);
+        if ((s->kind == S_FOR || s->kind == S_PARFOR || s->kind == S_PARASSIGN) &&
+            s->target && s->target->kind == N_NAME)
+            ns_add(vars, s->target->name);
+        collect_module_names(s->body, s->nbody, vars, funcs);
+        collect_module_names(s->orelse, s->norelse, vars, funcs);
+    }
+}
+
+static void name_refs(Node *n, NameSet *s, const char *loopvar) {
+    if (!n) return;
+    if (n->kind == N_NAME) {
+        if (strcmp(n->name, loopvar) != 0) ns_add(s, n->name);
+        return;
+    }
+    name_refs(n->a, s, loopvar);
+    name_refs(n->b, s, loopvar);
+    name_refs(n->c, s, loopvar);
+    for (int i = 0; i < n->nkids; i++) name_refs(n->kids[i], s, loopvar);
+}
+
+static void body_names(Stmt **body, int n, NameSet *s, const char *loopvar) {
+    for (int i = 0; i < n; i++) {
+        Stmt *st = body[i];
+        if (!st || st->kind == S_DEF) continue;
+        name_refs(st->expr, s, loopvar);
+        name_refs(st->expr2, s, loopvar);
+        name_refs(st->target, s, loopvar);
+        body_names(st->body, st->nbody, s, loopvar);
+        body_names(st->orelse, st->norelse, s, loopvar);
+    }
+}
+
+static int has_break_continue(Stmt **body, int n) {
+    for (int i = 0; i < n; i++) {
+        Stmt *s = body[i];
+        if (!s) continue;
+        if (s->kind == S_BREAK || s->kind == S_CONTINUE) return 1;
+        if (has_break_continue(s->body, s->nbody)) return 1;
+        if (has_break_continue(s->orelse, s->norelse)) return 1;
+    }
+    return 0;
+}
+
+/* Reads the bounds of a `range(...)` the runner can walk (a step of one).
+ * Writes the start and the count as expressions; returns 0 when the range
+ * is not one the parallel runner handles. */
+static int par_range(Node *r, Node **start, Node **count) {
+    if (!r || r->kind != N_CALL || !r->a || r->a->kind != N_NAME ||
+        strcmp(r->a->name, "range") || r->nkids < 1 || r->nkids > 3)
+        return 0;
+    if (r->nkids == 3) {
+        Node *k = r->kids[2];
+        int64_t step = (k->kind == N_INT) ? k->ival :
+            (k->kind == N_UNOP && k->op == 0 && k->a->kind == N_INT ? -k->a->ival : 0);
+        if (step != 1) return 0;
+    }
+    if (r->nkids == 1) {
+        Node *z = fnode(N_INT, r->line); z->ival = 0;
+        *start = z;
+        *count = agmt_node_clone(r->kids[0]);
+        return 1;
+    }
+    Node *a = agmt_node_clone(r->kids[0]);
+    Node *b = agmt_node_clone(r->kids[1]);
+    Node *diff = fnode(N_BINOP, r->line);
+    diff->op = 1;                       /* subtraction */
+    diff->a = b;
+    diff->b = agmt_node_clone(r->kids[0]);
+    *start = a;
+    *count = diff;
+    return 1;
+}
+
+/* Rewrites one eligible parallel loop into a synthetic function and the
+ * call that runs it. Returns 1 when it rewrote the loop, 0 when the loop
+ * is left alone (the tier will refuse it and the general backend takes it).
+ * The replacement call is written to *out. */
+static int rewrite_one_par(Stmt *s, NameSet *vars, NameSet *funcs,
+                           Stmt ***defs, int *ndef, int *cdef, int parno,
+                           Stmt **out) {
+    if (s->kind != S_PARFOR && s->kind != S_PARASSIGN) return 0;
+    if (!s->target || s->target->kind != N_NAME) return 0;
+    const char *loopvar = s->target->name;
+
+    Node *start, *count;
+    if (!par_range(s->expr, &start, &count)) return 0;
+    if (has_break_continue(s->body, s->nbody)) return 0;
+    if (s->kind == S_PARASSIGN) {
+        if (s->nbody <= 0) return 0;
+        Stmt *last = s->body[s->nbody - 1];
+        if (!last || last->kind != S_EXPR) return 0;
+    }
+
+    NameSet used = {0};
+    body_names(s->body, s->nbody, &used, loopvar);
+
+    /* every name the body uses is the loop variable, a module variable,
+     * a function of the program, or a builtin; the module variables become
+     * the captured parameters of the worker */
+    NameSet caps = {0};
+    for (int i = 0; i < used.n; i++) {
+        const char *nm = used.items[i];
+        if (is_builtin_name(nm) || ns_has(funcs, nm)) continue;
+        if (!ns_has(vars, nm)) return 0;          /* not capturable */
+        ns_add(&caps, nm);
+    }
+    if (caps.n > 5) return 0;                     /* the runner takes six args */
+
+    char name[32];
+    snprintf(name, sizeof(name), "__agm_par%d", parno);
+
+    /* the synthetic body: def __agm_parN(loopvar, caps...): <body> */
+    Stmt *def = fstmt(S_DEF, s->line);
+    def->name = agmt_xstrdup(name);
+    Node *params = fnode(N_LIST, s->line);
+    Node *entry = fnode(N_TUPLE, s->line);
+    Node *pn = fnode(N_NAME, s->line); pn->name = agmt_xstrdup(loopvar);
+    fadd(entry, pn);
+    fadd(entry, fnode(N_NONE, s->line));
+    fadd(entry, fnode(N_NONE, s->line));
+    fadd(params, entry);
+    for (int i = 0; i < caps.n; i++) {
+        Node *e = fnode(N_TUPLE, s->line);
+        Node *q = fnode(N_NAME, s->line); q->name = agmt_xstrdup(caps.items[i]);
+        fadd(e, q);
+        fadd(e, fnode(N_NONE, s->line));
+        fadd(e, fnode(N_NONE, s->line));
+        fadd(params, e);
+    }
+    def->params = params;
+    def->body = s->body;
+    def->nbody = s->nbody;
+    s->body = NULL;
+    s->nbody = 0;
+    if (s->kind == S_PARASSIGN) {
+        Stmt *last = def->body[def->nbody - 1];
+        if (last && last->kind == S_EXPR) last->kind = S_RETURN;
+    }
+    *defs = agmt_xrealloc(*defs, sizeof(Stmt *) * (size_t)(*cdef + 1));
+    (*defs)[(*cdef)++] = def;
+    *ndef = *cdef;
+
+    /* the call: results = __agm_par_collect(__agm_parN, start, count, caps)
+     * or __agm_par_run(__agm_parN, start, count, caps) */
+    bool collect = (s->kind == S_PARASSIGN);
+    Stmt *call = fstmt(collect ? S_ASSIGN : S_EXPR, s->line);
+    Node *callee = fnode(N_CALL, s->line);
+    Node *fref = fnode(N_NAME, s->line);
+    fref->name = agmt_xstrdup(collect ? "__agm_par_collect" : "__agm_par_run");
+    callee->a = fref;
+    Node *wref = fnode(N_NAME, s->line); wref->name = agmt_xstrdup(name);
+    fadd(callee, wref);
+    fadd(callee, start);
+    fadd(callee, count);
+    for (int i = 0; i < caps.n; i++) {
+        Node *r = fnode(N_NAME, s->line); r->name = agmt_xstrdup(caps.items[i]);
+        fadd(callee, r);
+    }
+    if (collect) {
+        call->target = fnode(N_NAME, s->line);
+        call->target->name = agmt_xstrdup(s->name);
+        call->expr = callee;
+    } else {
+        call->expr = callee;
+    }
+    *out = call;
+
+    ns_free(&used);
+    ns_free(&caps);
+    return 1;
+}
+
+static void rewrite_par_body(Stmt **body, int n, NameSet *vars, NameSet *funcs,
+                             Stmt ***defs, int *ndef, int *cdef, int *parno) {
+    for (int i = 0; i < n; i++) {
+        Stmt *s = body[i];
+        if (!s || s->kind == S_DEF) continue;
+        if (s->kind == S_PARFOR || s->kind == S_PARASSIGN) {
+            Stmt *repl = NULL;
+            if (rewrite_one_par(s, vars, funcs, defs, ndef, cdef, *parno, &repl)) {
+                (*parno)++;
+                agmt_stmt_free(s);          /* the loop is consumed by the rewrite */
+                body[i] = repl;
+                continue;
+            }
+        }
+        rewrite_par_body(s->body, s->nbody, vars, funcs, defs, ndef, cdef, parno);
+        rewrite_par_body(s->orelse, s->norelse, vars, funcs, defs, ndef, cdef, parno);
+    }
+}
+
+static void rewrite_fast_parallel(Program *prog) {
+    NameSet vars = {0}, funcs = {0};
+    collect_module_names(prog->stmts, prog->nstmts, &vars, &funcs);
+    Stmt **defs = NULL;
+    int ndef = 0, cdef = 0, parno = 0;
+    rewrite_par_body(prog->stmts, prog->nstmts, &vars, &funcs,
+                     &defs, &ndef, &cdef, &parno);
+    if (ndef) {
+        prog->stmts = agmt_xrealloc(prog->stmts,
+            sizeof(Stmt *) * (size_t)(prog->nstmts + ndef));
+        for (int i = 0; i < ndef; i++) prog->stmts[prog->nstmts++] = defs[i];
+        free(defs);
+    }
+    ns_free(&vars);
+    ns_free(&funcs);
+}
+
+/* True when the program has a parallel loop anywhere in its tree. */
+static int has_parallel(Stmt **body, int n) {
+    for (int i = 0; i < n; i++) {
+        Stmt *s = body[i];
+        if (!s) continue;
+        if (s->kind == S_PARFOR || s->kind == S_PARASSIGN) return 1;
+        if (has_parallel(s->body, s->nbody)) return 1;
+        if (has_parallel(s->orelse, s->norelse)) return 1;
+    }
+    return 0;
+}
+
+/* A deep copy of the whole statement list. The rewrite lifts a parallel
+ * loop's body into a synthetic function and consumes the loop, so it runs
+ * on a copy: if the tier then refuses the program, the original tree is
+ * still whole for the general backend to take. */
+static Stmt **clone_stmts(Stmt **body, int n) {
+    Stmt **out = agmt_xmalloc(sizeof(Stmt *) * (size_t)(n ? n : 1));
+    for (int i = 0; i < n; i++) out[i] = stmt_clone(body[i]);
+    return out;
+}
+
 /* ------------------------------------------------------------------ driver */
 
 static void analyse(C *c, Program *prog) {
+    rewrite_fast_parallel(prog);
     Fn *m = &c->fn[0];
     m->name = "";
     m->body = prog->stmts;
@@ -2195,6 +2622,14 @@ static void analyse(C *c, Program *prog) {
             no(c, "a call before a definition");
     for (int i = 1; i < c->nf; i++) c->fn[i].live = 0;
     reach_stmts(c, m->body, m->nbody);
+    /* a synthetic parallel worker is reached through the runner, not a
+     * direct call, so reachability never marks it; mark it and walk its
+     * body so the functions it calls are reached too */
+    for (int i = 1; i < c->nf; i++)
+        if (is_synthetic_par(c->fn[i].name)) {
+            c->fn[i].live = 1;
+            reach_stmts(c, c->fn[i].body, c->fn[i].nbody);
+        }
 
     do {
         c->changed = 0;
@@ -2210,7 +2645,8 @@ static void analyse(C *c, Program *prog) {
         if (!f->live) continue;
         c->cur = f;
         for (int k = 0; k < f->nv; k++)
-            if (f->v[k].t == T_BOT || f->v[k].t == T_VOID) no(c, "a type that stayed unknown");
+            if (f->v[k].t == T_BOT || f->v[k].t == T_VOID)
+                no(c, "a type that stayed unknown");
         uint64_t have = f->nparams ? (1ULL << f->nparams) - 1 : 0;
         bool falls = da(c, f->body, f->nbody, &have);
         if (f->def) {
@@ -2235,6 +2671,17 @@ int agmt_native_fast(Program *prog, const char *out_path, char *err, size_t errl
     if (!c) return 0;
     c->c = x64_new();
     int result = 0;
+    /* The parallel rewrite consumes the loops it lifts, so it runs on a
+     * copy of the tree. If the tier then refuses the program, the original
+     * is put back whole for the general backend to take. */
+    Stmt **saved = NULL;
+    int saved_n = 0, bailed = 0;
+    if (has_parallel(prog->stmts, prog->nstmts)) {
+        saved = prog->stmts;
+        saved_n = prog->nstmts;
+        prog->stmts = clone_stmts(saved, saved_n);
+        prog->nstmts = saved_n;
+    }
     if (setjmp(c->bail) == 0) {
         analyse(c, prog);
         c->simd = !getenv("AGMT_NO_SIMD") && __builtin_cpu_supports("avx512f") &&
@@ -2268,10 +2715,25 @@ int agmt_native_fast(Program *prog, const char *out_path, char *err, size_t errl
         int entry = x64_label_offset(c->c, c->fn[0].label);
         result = elf_write_executable(out_path, c->c, NULL, 0, 0, (size_t)entry,
                                       &ep, err, errlen) ? 1 : -1;
-    } else if (getenv("AGMT_DUMP_TYPES")) {
-        fprintf(stderr, "typed tier refused: %s\n", c->why);
+    } else {
+        bailed = 1;
+        if (getenv("AGMT_DUMP_TYPES"))
+            fprintf(stderr, "typed tier refused: %s\n", c->why);
+    }
+    if (bailed && saved) {
+        for (int i = 0; i < prog->nstmts; i++) agmt_stmt_free(prog->stmts[i]);
+        free(prog->stmts);
+        prog->stmts = saved;
+        prog->nstmts = saved_n;
     }
 out:
+    /* On success the caller frees the rewritten copy that is now
+     * prog->stmts; the original tree it replaced is put back only on a
+     * refusal, so it is released here when the tier took the program. */
+    if (!bailed && saved) {
+        for (int i = 0; i < saved_n; i++) agmt_stmt_free(saved[i]);
+        free(saved);
+    }
     for (int i = 0; i < c->nd; i++) free((void *)c->data[i].bytes);
     x64_free(c->c);
     free(c);

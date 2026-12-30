@@ -145,11 +145,12 @@ program at a time, comparing the output, the errors and the status.
 
 One thing the native backend does not carry yet, and says so when it
 meets it: the statistics of the bytecode machine. The parallel loops are
-carried: the native backend rewrites a `parallel for` into a synthetic
-function and a call to the thread pool, and parallelises an independent
-`for` loop on its own. A program that uses the bytecode statistics is
-refused at build time with a message that names the feature, rather than
-built into something that would answer differently from the interpreter.
+carried by both tiers: the typed tier lifts a `parallel for` body into a
+synthetic function and runs it on the worker threads, and the general
+tier does the same and parallelises an independent `for` loop on its
+own. A program that uses the bytecode statistics is refused at build
+time with a message that names the feature, rather than built into
+something that would answer differently from the interpreter.
 
 ## 5. Memory
 
