@@ -85,7 +85,8 @@ static Var *var(C *c, const char *name) {
 static void add_var(C *c, Fn *f, const char *name) {
     if (var_index(f, name) >= 0) return;
     if (f->nv == MAXV) no(c, "too many locals");
-    static const char *const RES[] = { "print", "len", "float", "int", "sum", "range" };
+    static const char *const RES[] = { "print", "len", "float", "int", "sum",
+        "range", "abs", "min", "max" };
     for (int i = 0; i < 6; i++)
         if (strcmp(name, RES[i]) == 0) no(c, "a builtin name is rebound");
     for (int i = 1; i < c->nf; i++)
@@ -206,29 +207,6 @@ static T ty_call(C *c, Node *n) {
         list_takes(c, l, ty(c, n->kids[0]));
         return T_VOID;
     }
-    /* the synthetic call of a rewritten parallel loop: the first argument
-     * is the worker's name (a function, not a local), the next two are the
-     * start and the count, and the rest are the captured values. The
-     * worker's parameters take their types from the call: the loop variable
-     * is always an integer, and each capture takes the type of its argument. */
-    if (f->kind == N_NAME &&
-        (strcmp(f->name, "__agm_par_collect") == 0 ||
-         strcmp(f->name, "__agm_par_run") == 0)) {
-        if (n->nkids < 3 || n->kids[0]->kind != N_NAME) no(c, "a parallel call");
-        if (ty(c, n->kids[1]) != T_INT) no(c, "a non-integer start");
-        if (ty(c, n->kids[2]) != T_INT) no(c, "a non-integer count");
-        Fn *w = user_fn(c, n->kids[0]->name);
-        if (w) {
-            set(c, &w->v[0].t, T_INT);
-            for (int i = 3; i < n->nkids; i++)
-                flow(c, &w->v[i - 2].t, n->kids[i]);
-        }
-        T lt = T_LIST;
-        if (w && w->ret == T_INT) lt = T_LISTI;
-        else if (w && (w->ret == T_FLOAT || w->ret == T_SUM)) lt = T_LISTF;
-        for (int i = 3; i < n->nkids; i++) (void)ty(c, n->kids[i]);
-        return strcmp(f->name, "__agm_par_collect") == 0 ? lt : T_VOID;
-    }
     if (f->kind != N_NAME) no(c, "a method or computed call");
     if (var_index(c->cur, f->name) >= 0) no(c, "a call through a variable");
     Fn *u = user_fn(c, f->name);
@@ -242,6 +220,27 @@ static T ty_call(C *c, Node *n) {
             if (n->kids[i]->kind != N_STR && ty(c, n->kids[i]) == T_VOID)
                 no(c, "printing no value");
         return T_VOID;
+    }
+    /* abs takes one number; min/max take a list or two numbers. */
+    if (strcmp(f->name, "abs") == 0) {
+        if (n->nkids != 1) no(c, "an unsupported builtin");
+        T a = ty(c, n->kids[0]);
+        if (a == T_INT) return T_INT;
+        if (a == T_FLOAT || a == T_SUM) return T_FLOAT;
+        if (a == T_BOT) return T_BOT;
+        no(c, "abs of a non-number");
+    }
+    if (strcmp(f->name, "min") == 0 || strcmp(f->name, "max") == 0) {
+        if (n->nkids == 1)
+            no(c, "min/max of a list is not in the typed tier");
+        if (n->nkids != 2) no(c, "an unsupported builtin");
+        T a = ty(c, n->kids[0]), b = ty(c, n->kids[1]);
+        if (a == T_BOT || b == T_BOT) return T_BOT;
+        if (!is_num(a) || !is_num(b)) no(c, "min/max of a non-number");
+        if (a != b && !(is_flt(a) && is_flt(b)))
+            no(c, "min/max of unlike types");
+        if (is_flt(a)) return T_FLOAT;
+        return T_INT;
     }
     if (n->nkids != 1) no(c, "an unsupported builtin");
     T a = ty(c, n->kids[0]);
@@ -339,21 +338,30 @@ static Node augmented(Stmt *s) {
     return b;
 }
 
+/* A for loop iterates either a range() call or a list variable. The returned
+ * node is the range call or the list expression. *step is 0 for a list. */
 static Node *range_call(C *c, Stmt *s, int64_t *step) {
     Node *r = s->expr;
-    if (!r || r->kind != N_CALL || r->a->kind != N_NAME || strcmp(r->a->name, "range") ||
-        r->nkids < 1 || r->nkids > 3 || user_fn(c, "range") ||
-        !s->target || s->target->kind != N_NAME)
-        no(c, "a for loop that is not over range");
-    *step = 1;
-    if (r->nkids == 3) {
-        Node *k = r->kids[2];
-        if (k->kind == N_INT) *step = k->ival;
-        else if (k->kind == N_UNOP && k->op == 0 && k->a->kind == N_INT) *step = -k->a->ival;
-        else no(c, "a range step that is not a constant");
-        if (*step == 0 || *step > INT32_MAX || *step < -INT32_MAX) no(c, "a range step");
+    if (!r || !s->target || s->target->kind != N_NAME)
+        no(c, "a for loop that is not over range or a list");
+    if (r->kind == N_CALL && r->a->kind == N_NAME && strcmp(r->a->name, "range") == 0 &&
+        r->nkids >= 1 && r->nkids <= 3 && !user_fn(c, "range")) {
+        *step = 1;
+        if (r->nkids == 3) {
+            Node *k = r->kids[2];
+            if (k->kind == N_INT) *step = k->ival;
+            else if (k->kind == N_UNOP && k->op == 0 && k->a->kind == N_INT) *step = -k->a->ival;
+            else no(c, "a range step that is not a constant");
+            if (*step == 0 || *step > INT32_MAX || *step < -INT32_MAX) no(c, "a range step");
+        }
+        return r;
     }
-    return r;
+    if ((r->kind == N_NAME && is_list(var(c, r->name)->t)) || r->kind == N_LIST) {
+        *step = 0;
+        return r;
+    }
+    no(c, "a for loop that is not over range or a list");
+    return NULL;
 }
 
 static void infer(C *c, Stmt **body, int n) {
@@ -375,9 +383,15 @@ static void infer(C *c, Stmt **body, int n) {
                 } else no(c, "an assignment target");
                 break;
             case S_AUGASSIGN: {
-                if (s->target->kind != N_NAME) no(c, "an augmented target");
-                Node b = augmented(s);
-                set(c, &var(c, s->target->name)->t, ty(c, &b));
+                if (s->target->kind == N_NAME) {
+                    Node b = augmented(s);
+                    set(c, &var(c, s->target->name)->t, ty(c, &b));
+                } else if (s->target->kind == N_INDEX && s->target->a->kind == N_NAME) {
+                    Node b = augmented(s);
+                    T r = ty(c, &b);
+                    if (r != ty(c, s->target)) no(c, "an augmented target of this type");
+                    list_takes(c, var(c, s->target->a->name), r);
+                } else no(c, "an augmented target");
                 break;
             }
             case S_IF: case S_WHILE: {
@@ -392,11 +406,18 @@ static void infer(C *c, Stmt **body, int n) {
                 int64_t step;
                 Node *r = range_call(c, s, &step);
                 if (s->norelse) no(c, "a loop with else");
-                for (int k = 0; k < r->nkids; k++) {
-                    T a = ty(c, r->kids[k]);
-                    if (a != T_BOT && a != T_INT) no(c, "a non-integer range");
+                if (step != 0) {
+                    for (int k = 0; k < r->nkids; k++) {
+                        T a = ty(c, r->kids[k]);
+                        if (a != T_BOT && a != T_INT) no(c, "a non-integer range");
+                    }
+                    set(c, &var(c, s->target->name)->t, T_INT);
+                } else {
+                    T lt = ty(c, r);
+                    T et = elem(lt);
+                    if (et == T_BOT) no(c, "a for loop over an untyped list");
+                    set(c, &var(c, s->target->name)->t, et);
                 }
-                set(c, &var(c, s->target->name)->t, T_INT);
                 infer(c, s->body, s->nbody);
                 break;
             }
@@ -421,12 +442,7 @@ static void da_expr(C *c, Node *n, uint64_t have) {
     }
     if (n->kind == N_CALL) {
         if (n->a->kind == N_ATTR) da_expr(c, n->a->a, have);
-        /* the worker name of a rewritten parallel loop is a function, not
-         * a local: it is not a value to have assigned */
-        int skip = (n->a->kind == N_NAME &&
-            (strcmp(n->a->name, "__agm_par_collect") == 0 ||
-             strcmp(n->a->name, "__agm_par_run") == 0)) ? 1 : 0;
-        for (int i = skip; i < n->nkids; i++) da_expr(c, n->kids[i], have);
+        for (int i = 0; i < n->nkids; i++) da_expr(c, n->kids[i], have);
         return;
     }
     da_expr(c, n->a, have);
@@ -495,7 +511,8 @@ static void esc_expr(C *c, Node *n) {
     if (n->kind == N_CALL) {
         const char *f = n->a->kind == N_NAME ? n->a->name : NULL;
         bool borrows = f && !user_fn(c, f) &&
-            (!strcmp(f, "len") || !strcmp(f, "sum") || !strcmp(f, "print"));
+            (!strcmp(f, "len") || !strcmp(f, "sum") || !strcmp(f, "print") ||
+             !strcmp(f, "min") || !strcmp(f, "max"));
         for (int i = 0; i < n->nkids; i++)
             if (!borrows || n->kids[i]->kind != N_NAME) esc_expr(c, n->kids[i]);
         return;
@@ -838,12 +855,39 @@ static void address(C *c, Var *l, int line) {
     jcc(c, X64_AE, neg);
     lbl(c, c->stub[ni].back);
     x64_mov_r64_mem(c->c, X64_RDX, X64_RDX, 24);
-    rex(c, 1, 0, X64_RCX); x64_u8(c->c, 0xc1); rr(c, 4, X64_RCX); x64_u8(c->c, 4);
-    x64_add_r64(c->c, X64_RDX, X64_RCX);
+    x64_u8(c->c, 0x48); x64_u8(c->c, 0x8d); x64_u8(c->c, 0x14); x64_u8(c->c, 0xca);  /* lea rdx,[rdx+rcx*8] */
+}
+
+static void jo(C *c, int op, int line) {
+    static const char *const M[] = { "integer overflow in '+'",
+        "integer overflow in '-'", "integer overflow in '*'" };
+    jcc(c, X64_O, stub(c, K_ARITH, M[op], line));
+}
+static bool atom(C *c, Node *n) {
+    return n->kind == N_INT || (n->kind == N_NAME && var(c, n->name)->t == T_INT);
+}
+static bool small(C *c, Node *n) {
+    return atom(c, n) || (n->kind == N_BINOP && n->op <= 1 && atom(c, n->a) &&
+                          n->a->kind == N_NAME && atom(c, n->b) &&
+                          (n->b->kind == N_NAME || imm32(n->b)));
+}
+static void iarith(C *c, int op, int d, int s, int line);
+static void iarith_imm(C *c, int op, int d, int32_t v, int line);
+/* touches only `reg` (and rax when an operand lives in memory and reg is rax) */
+static void into(C *c, int reg, Node *n) {
+    if (atom(c, n)) { sint(c, reg, n); return; }
+    sint(c, reg, n->a);
+    if (imm32(n->b)) iarith_imm(c, n->op, reg, (int32_t)n->b->ival, n->line);
+    else if (home(c, n->b) >= 0) iarith(c, n->op, reg, home(c, n->b), n->line);
+    else {
+        opm(c, n->op ? 0x2b : 0x03, reg, X64_RBP, var(c, n->b->name)->off);
+        jo(c, n->op, n->line);
+    }
 }
 
 static void element(C *c, Node *n) {
-    if (simple_int(c, n->b)) sint(c, X64_RCX, n->b);
+    if (small(c, n->b)) into(c, X64_RCX, n->b);
+    else if (simple_int(c, n->b)) sint(c, X64_RCX, n->b);
     else { ev(c, n->b); mov_rr(c, X64_RCX, X64_RAX); }
     address(c, var(c, n->a->name), n->line);
 }
@@ -936,11 +980,6 @@ static void fbinop(C *c, Node *n) {
     farith(c, op, 0, s);
 }
 
-static void jo(C *c, int op, int line) {
-    static const char *const M[] = { "integer overflow in '+'",
-        "integer overflow in '-'", "integer overflow in '*'" };
-    jcc(c, X64_O, stub(c, K_ARITH, M[op], line));
-}
 
 static void iarith(C *c, int op, int d, int s, int line) {
     if (op == 0) x64_add_r64(c->c, d, s);
@@ -976,6 +1015,38 @@ static int ipair(C *c, Node *l, Node *r) {
     return X64_RCX;
 }
 
+static void raw3(C *c, int a, int b, int d) { x64_u8(c->c, (uint8_t)a); x64_u8(c->c, (uint8_t)b); x64_u8(c->c, (uint8_t)d); }
+
+/* floor(x / d) = s ^ ((x ^ s) / d) with s = x >> 63; the inner quotient is of
+ * a number below 2^63, so one high multiply by a 64-bit reciprocal is exact. */
+static void divc(C *c, Node *n) {
+    uint64_t d = (uint64_t)n->b->ival;
+    int l = 64 - __builtin_clzll(d - 1);
+    ev(c, n->a);
+    if (!(d & (d - 1))) {
+        if (n->op == 5) alu_i(c, 4, X64_RAX, (int32_t)(d - 1));       /* and */
+        else { raw3(c, 0x48, 0xc1, 0xf8); x64_u8(c->c, (uint8_t)l); } /* sar */
+        return;
+    }
+    uint64_t m = (uint64_t)(((unsigned __int128)1 << (63 + l)) / d) + 1;
+    int t = temp(c, 1);
+    if (n->op == 5) store(c, toff(c, t), X64_RAX);
+    mov_rr(c, X64_RCX, X64_RAX);
+    raw3(c, 0x48, 0xc1, 0xf9); x64_u8(c->c, 63);                /* sar rcx, 63 */
+    raw3(c, 0x48, 0x31, 0xc8);                                  /* xor rax, rcx */
+    x64_mov_r64_imm64(c->c, X64_RDX, m);
+    raw3(c, 0x48, 0xf7, 0xe2);                                  /* mul rdx */
+    raw3(c, 0x48, 0xc1, 0xea); x64_u8(c->c, (uint8_t)(l - 1));  /* shr rdx */
+    raw3(c, 0x48, 0x31, 0xca);                                  /* xor rdx, rcx */
+    if (n->op == 4) mov_rr(c, X64_RAX, X64_RDX);
+    else {
+        rex(c, 1, X64_RDX, X64_RDX); x64_u8(c->c, 0x69); rr(c, X64_RDX, X64_RDX); x64_u32(c->c, (uint32_t)d);
+        load(c, X64_RAX, toff(c, t));
+        x64_sub_r64(c->c, X64_RAX, X64_RDX);
+    }
+    c->depth = t;
+}
+
 static void ibinop(C *c, Node *n) {
     int op = n->op;
     if (op <= 2) {
@@ -998,6 +1069,7 @@ static void ibinop(C *c, Node *n) {
         }
         return;
     }
+    if (imm32(n->b) && n->b->ival > 1) { divc(c, n); return; }
     mov_rr(c, X64_RCX, ipair(c, n->a, n->b));
     bool safe = n->b->kind == N_INT && n->b->ival != 0 && n->b->ival != -1;
     int done = label(c);
@@ -1094,119 +1166,84 @@ static void call_user(C *c, Fn *u, Node *n) {
     c->depth = base;
 }
 
+/* Lists of the typed tier hold bare 8-byte numbers: the type is static. */
 static void append(C *c, Var *l, int value_off, T vt) {
     int slow = label(c), done = label(c);
-    int tag = vt == T_INT ? NT_INT : NT_FLOAT;
+    (void)vt;
     get(c, X64_RDX, l);
     x64_mov_r64_mem(c->c, X64_RCX, X64_RDX, 8);
     opm(c, 0x3b, X64_RCX, X64_RDX, 16);
     jcc(c, X64_AE, slow);
     x64_mov_r64_mem(c->c, X64_RAX, X64_RDX, 24);
-    rex(c, 1, 0, X64_RCX); x64_u8(c->c, 0xc1); rr(c, 4, X64_RCX); x64_u8(c->c, 4);
+    rex(c, 1, 0, X64_RCX); x64_u8(c->c, 0xc1); rr(c, 4, X64_RCX); x64_u8(c->c, 3);
     x64_add_r64(c->c, X64_RAX, X64_RCX);
     load(c, X64_RCX, value_off);
     x64_mov_mem_r64(c->c, X64_RAX, 0, X64_RCX);
-    x64_mov_m64_imm32(c->c, X64_RAX, 8, (uint32_t)tag);
     opm(c, 0xff, 0, X64_RDX, 8);                   /* inc len */
     jmp_(c, done);
     lbl(c, slow);
     spill(c);
     get(c, X64_RAX, l);
-    load(c, X64_RDX, value_off);
-    mov_i(c, X64_RCX, tag);
+    load(c, X64_RSI, value_off);
     mov_rr(c, X64_RDI, X64_RAX);
-    mov_i(c, X64_RSI, NT_LIST);
-    rt(c, "agm_rt_list_append");
+    rt(c, "agm_rt_upush");
     reload(c);
     lbl(c, done);
 }
 
 static void print(C *c, Node *n) {
-    int k = n->nkids, base = temp(c, 2 * k + 1);
-    int first = toff(c, base + 2 * k);             /* the lowest address */
+    int k = n->nkids, base = temp(c, k + 1);
+    /* every argument is read before any is written */
     for (int i = 0; i < k; i++) {
         Node *a = n->kids[i];
-        int p = first + 16 * i;
-        if (a->kind == N_STR) {
-            const char *s = a->sval ? a->sval : "";
-            const char *d = data(c, s, strlen(s));
+        if (a->kind == N_STR || a->kind == N_INT) continue;
+        T t = ty(c, a);
+        ev(c, a);
+        if (is_list(t)) {
             spill(c);
-            x64_lea_r64_rip_symbol(c->c, X64_RDI, d);
-            mov_i(c, X64_RSI, (int64_t)strlen(s));
-            rt(c, "agm_rt_str_new");
+            mov_rr(c, X64_RDI, X64_RAX);
+            mov_i(c, X64_RSI, t == T_LISTF);
+            rt(c, "agm_rt_ubox");
             reload(c);
-            store(c, p, X64_RAX);
-            store(c, p + 8, X64_RDX);
+        }
+        keep(c, t, toff(c, base + i));
+    }
+    spill(c);
+    for (int i = 0; i < k; i++) {
+        Node *a = n->kids[i];
+        if (i) rt(c, "agm_rt_wsp");
+        if (a->kind == N_STR) {
+            const char *str = a->sval ? a->sval : "";
+            x64_lea_r64_rip_symbol(c->c, X64_RDI, data(c, str, strlen(str)));
+            rt(c, "agm_rt_wstr");
+            continue;
+        }
+        if (a->kind == N_INT) {
+            mov_i(c, X64_RDI, a->ival);
+            rt(c, "agm_rt_wint");
             continue;
         }
         T t = ty(c, a);
-        ev(c, a);
-        keep(c, t, p);
-        x64_mov_m64_imm32(c->c, X64_RBP, p + 8, t == T_INT ? NT_INT :
-            t == T_BOOL ? NT_BOOL : is_list(t) ? NT_LIST : NT_FLOAT);
-        if (t == T_SUM) {
+        load(c, X64_RDI, toff(c, base + i));
+        if (t == T_INT) { rt(c, "agm_rt_wint"); continue; }
+        mov_i(c, X64_RSI, t == T_BOOL ? NT_BOOL : is_list(t) ? NT_LIST : NT_FLOAT);
+        if (t == T_SUM) {                          /* an empty sum is the integer 0 */
             int real = label(c);
             x64_mov_r64_imm64(c->c, X64_RAX, SUM_EMPTY);
-            opm(c, 0x39, X64_RAX, X64_RBP, p);
+            x64_cmp_r64(c->c, X64_RDI, X64_RAX);
             jcc(c, X64_NE, real);
-            x64_mov_m64_imm32(c->c, X64_RBP, p, 0);
-            x64_mov_m64_imm32(c->c, X64_RBP, p + 8, NT_INT);
+            mov_i(c, X64_RDI, 0);
+            mov_i(c, X64_RSI, NT_INT);
             lbl(c, real);
         }
-    }
-    spill(c);
-    x64_lea_r64(c->c, X64_RDI, X64_RBP, first);
-    mov_i(c, X64_RSI, k);
-    rt(c, "agm_rt_print");
-    reload(c);
-    c->depth = base;
-}
-
-/* Emits the call of a rewritten parallel loop. The arguments are laid out
- * in the AgmParFastArgs shape on the stack and the runner is called with
- * their address; for a collected loop the list of results comes back in
- * rax, which the caller stores as the value of the assignment. */
-static void emit_par_call(C *c, Node *n, int collect) {
-    Fn *u = user_fn(c, n->kids[0]->name);
-    if (!u) no(c, "a parallel worker that is not a function");
-    if (collect && u->ret != T_INT && u->ret != T_FLOAT && u->ret != T_SUM)
-        no(c, "a parallel loop that returns a value the runner cannot carry");
-    int tag = (u->ret == T_INT) ? NT_INT : NT_FLOAT;
-    int ncap = n->nkids - 3;
-    if (ncap > 5) no(c, "a parallel loop with too many captured values");
-
-    /* The arguments are laid out as an AgmParFastArgs on the stack. The
-     * temp slots run downwards from the base, so the base pointer is the
-     * lowest slot: the fields then climb back up through slots that are all
-     * below the locals, and `spill` cannot reach them. */
-    int nb = 5 + 2 * ncap;
-    int base = temp(c, nb);
-    int o = toff(c, base + nb - 1);
-    x64_lea_r64_rip_label(c->c, X64_RAX, u->label);
-    store(c, o, X64_RAX);                       /* fn */
-    x64_mov_m64_imm32(c->c, X64_RBP, o + 8, (uint32_t)tag);
-    ev(c, n->kids[1]);
-    store(c, o + 16, X64_RAX);                  /* start */
-    ev(c, n->kids[2]);
-    store(c, o + 24, X64_RAX);                  /* count */
-    x64_mov_m64_imm32(c->c, X64_RBP, o + 32, (uint32_t)ncap);
-    for (int i = 0; i < ncap; i++) {
-        Node *cap = n->kids[3 + i];
-        T ct = ty(c, cap);
-        int co = o + 40 + 16 * i;
-        ev(c, cap);
-        if (ct == T_FLOAT || ct == T_SUM) {
-            x64_movsd_mem_xmm(c->c, X64_RBP, co, 0);
-            x64_mov_m64_imm32(c->c, X64_RBP, co + 8, NT_FLOAT);
-        } else {
-            store(c, co, X64_RAX);
-            x64_mov_m64_imm32(c->c, X64_RBP, co + 8,
-                ct == T_BOOL ? NT_BOOL : is_list(ct) ? NT_LIST : NT_INT);
+        rt(c, "agm_rt_wval");
+        if (is_list(t)) {
+            load(c, X64_RDI, toff(c, base + i));
+            mov_i(c, X64_RSI, NT_LIST);
+            rt(c, "agm_release");
         }
     }
-    spill(c);
-    x64_lea_r64(c->c, X64_RDI, X64_RBP, o);
-    rt(c, collect ? "agm_rt_par_collect_fast" : "agm_rt_par_run_fast");
+    rt(c, "agm_rt_wnl");
     reload(c);
     c->depth = base;
 }
@@ -1231,16 +1268,68 @@ static void ev_call(C *c, Node *n) {
         c->depth = t;
         return;
     }
-    if (f->kind == N_NAME &&
-        (strcmp(f->name, "__agm_par_collect") == 0 ||
-         strcmp(f->name, "__agm_par_run") == 0)) {
-        emit_par_call(c, n, strcmp(f->name, "__agm_par_collect") == 0);
-        return;
-    }
     Fn *u = user_fn(c, f->name);
     if (u) { call_user(c, u, n); return; }
     if (strcmp(f->name, "print") == 0) { print(c, n); return; }
     Node *a = n->kids[0];
+    if (strcmp(f->name, "abs") == 0) {
+        T t = ty(c, a);
+        if (t == T_INT) {
+            ev(c, a);                                /* rax = v */
+            x64_test_r64(c->c, X64_RAX, X64_RAX);
+            int neg = label(c), done = label(c);
+            jcc(c, X64_S, neg);                      /* negative? */
+            jmp_(c, done);
+            lbl(c, neg);
+            x64_neg_r64(c->c, X64_RAX);
+            jcc(c, X64_O, stub(c, K_ARITH, "integer overflow in 'abs'", n->line));
+            lbl(c, done);
+        } else {
+            evf(c, a);                                /* xmm0 = v */
+            /* clear the sign bit: rax = bits, and with 0x7fff... */
+            x64_movq_r64_xmm(c->c, X64_RAX, 0);
+            x64_mov_r64_imm64(c->c, X64_RCX, 0x7FFFFFFFFFFFFFFFULL);
+            x64_and_r64(c->c, X64_RAX, X64_RCX);
+            x64_movq_xmm_r64(c->c, 0, X64_RAX);
+        }
+        return;
+    }
+    if (strcmp(f->name, "min") == 0 || strcmp(f->name, "max") == 0) {
+        bool want_max = strcmp(f->name, "max") == 0;
+        T t = ty(c, a);
+        if (t == T_INT) {
+            int s = temp(c, 1);
+            ev(c, n->kids[0]);                         /* rax = a */
+            store(c, toff(c, s), X64_RAX);            /* save a */
+            ev(c, n->kids[1]);                         /* rax = b */
+            load(c, X64_RCX, toff(c, s));              /* rcx = a */
+            int cc = want_max ? X64_G : X64_L;         /* a wins when a>b / a<b */
+            int take_a = label(c), done = label(c);
+            x64_cmp_r64(c->c, X64_RCX, X64_RAX);
+            jcc(c, cc, take_a);
+            jmp_(c, done);                             /* b (rax) is the result */
+            lbl(c, take_a);
+            mov_rr(c, X64_RAX, X64_RCX);
+            lbl(c, done);
+            c->depth = s;
+        } else {
+            int s = temp(c, 1);
+            evf(c, n->kids[0]);                        /* xmm0 = a */
+            fstore(c, toff(c, s), 0);                  /* save a */
+            evf(c, n->kids[1]);                        /* xmm0 = b */
+            fload(c, 1, toff(c, s));                   /* xmm1 = a */
+            int cc = want_max ? X64_A : X64_B;         /* a wins when a>b / a<b */
+            int take_a = label(c), done = label(c);
+            x64_ucomisd(c->c, 1, 0);                   /* compare xmm1 (a) vs xmm0 (b) */
+            jcc(c, cc, take_a);
+            jmp_(c, done);                             /* b (xmm0) is the result */
+            lbl(c, take_a);
+            movapd(c, 0, 1);
+            lbl(c, done);
+            c->depth = s;
+        }
+        return;
+    }
     if (strcmp(f->name, "len") == 0) {
         ev(c, a);
         x64_mov_r64_mem(c->c, X64_RAX, X64_RAX, 8);
@@ -1269,7 +1358,7 @@ static void ev_call(C *c, Node *n) {
         lbl(c, loop);
         x64_u8(c->c, 0xf2); x64_u8(c->c, 0x0f); x64_u8(c->c, 0x58);
         mem(c, 0, X64_RDX, 0);                      /* addsd xmm0, [rdx] */
-        alu_i(c, A_ADD, X64_RDX, 16);
+        alu_i(c, A_ADD, X64_RDX, 8);
         alu_i(c, A_SUB, X64_RCX, 1);
         jcc(c, X64_NE, loop);
         jmp_(c, done);
@@ -1460,8 +1549,7 @@ static void release(C *c, Var *v) {
     jcc(c, X64_E, none);
     spill(c);
     mov_rr(c, X64_RDI, X64_RAX);
-    mov_i(c, X64_RSI, NT_LIST);
-    rt(c, "agm_release");
+    rt(c, "agm_rt_ufree");
     reload(c);
     lbl(c, none);
 }
@@ -1496,7 +1584,7 @@ static void assign(C *c, Var *v, Node *e) {
         if (imm32(e->b)) { iarith_imm(c, e->op, v->reg, (int32_t)e->b->ival, e->line); return; }
         if (home(c, e->b) >= 0) { iarith(c, e->op, v->reg, home(c, e->b), e->line); return; }
     }
-    if (v->reg >= 0 && v->t == T_INT && e->kind == N_BINOP && e->op <= 1 &&
+    if (v->reg >= 0 && v->t == T_INT && e->kind == N_BINOP && e->op <= 2 &&
         e->a->kind == N_NAME && home(c, e->a) >= 0 && !mentions(e->b, v->name) &&
         (imm32(e->b) || home(c, e->b) >= 0)) {
         mov_rr(c, v->reg, home(c, e->a));
@@ -1517,8 +1605,103 @@ static void assign(C *c, Var *v, Node *e) {
         farith(c, e->op, v->reg, sflt(c, 1, e->b));
         return;
     }
+    if (v->t == T_INT && imm32(e)) {
+        if (v->reg >= 0) mov_i(c, v->reg, e->ival);
+        else x64_mov_m64_imm32(c->c, X64_RBP, v->off, (int32_t)e->ival);
+        return;
+    }
+    if (v->t == T_FLOAT && e->kind == N_FLOAT && v->reg >= 0) { fconst(c, v->reg, e->fval); return; }
+    if (e->kind == N_NAME && var(c, e->name)->t == v->t) {
+        Var *from = var(c, e->name);
+        if (v->reg >= 0) { if (is_flt(v->t)) fget(c, v->reg, from); else get(c, v->reg, from); return; }
+        if (from->reg >= 0) { if (is_flt(v->t)) fstore(c, v->off, from->reg); else store(c, v->off, from->reg); return; }
+    }
     ev(c, e);
     put(c, v);
+}
+
+/* a[i] op= x: read a[i], compute a[i] op x, write back. The index is
+ * evaluated once. The result is saved to a slot before the address is
+ * recomputed, because address() may move a list held in rax. */
+static void index_augassign(C *c, Stmt *s) {
+    Node *i = s->target->b;
+    Var *l = var(c, s->target->a->name);
+    T vt = ty(c, s->target);
+    int op = s->op;
+    int t = temp(c, 3);                 /* t = index, t+1 = old, t+2 = result */
+    /* 1. compute and save the index */
+    if (small(c, i)) into(c, X64_RCX, i);
+    else if (simple_int(c, i)) sint(c, X64_RCX, i);
+    else { ev(c, i); mov_rr(c, X64_RCX, X64_RAX); }
+    store(c, toff(c, t), X64_RCX);
+    /* 2. load the old value from a[i] */
+    load(c, X64_RCX, toff(c, t));
+    address(c, l, s->line);              /* rdx = element address */
+    if (is_flt(vt)) {
+        x64_movsd_xmm_mem(c->c, 0, X64_RDX, 0);   /* xmm0 = old */
+        fstore(c, toff(c, t + 1), 0);              /* save old */
+    } else {
+        x64_mov_r64_mem(c->c, X64_RAX, X64_RDX, 0); /* rax = old */
+        store(c, toff(c, t + 1), X64_RAX);         /* save old */
+    }
+    /* 3. compute old op x */
+    if (is_flt(vt)) {
+        evf(c, s->expr2);                          /* xmm0 = x */
+        fload(c, 1, toff(c, t + 1));               /* xmm1 = old (reload) */
+        farith(c, op, 1, 0);                       /* xmm1 = old op x */
+        movapd(c, 0, 1);                           /* xmm0 = result */
+    } else if (op <= 2) {                           /* +=, -=, *= */
+        ev(c, s->expr2);                            /* rax = x */
+        load(c, X64_RCX, toff(c, t + 1));          /* rcx = old (reload) */
+        iarith(c, op, X64_RCX, X64_RAX, s->line);  /* rcx = old op x */
+        mov_rr(c, X64_RAX, X64_RCX);                /* rax = result */
+    } else {                                        /* %= */
+        load(c, X64_RAX, toff(c, t + 1));          /* rax = old */
+        store(c, toff(c, t + 2), X64_RAX);         /* save old */
+        ev(c, s->expr2);                            /* rax = x */
+        mov_rr(c, X64_RCX, X64_RAX);                /* rcx = x (divisor) */
+        load(c, X64_RAX, toff(c, t + 2));          /* rax = old (dividend) */
+        bool safe = s->expr2->kind == N_INT && s->expr2->ival != 0 &&
+                    s->expr2->ival != -1;
+        int done = label(c);
+        if (!safe) {
+            x64_test_r64(c->c, X64_RCX, X64_RCX);
+            jcc(c, X64_E, stub(c, K_ARITH, "division by zero", s->line));
+            int ordinary = label(c);
+            alu_i(c, A_CMP, X64_RCX, -1);           /* idiv traps on MIN / -1 */
+            jcc(c, X64_NE, ordinary);
+            mov_i(c, X64_RAX, 0);                   /* MIN % -1 = 0 */
+            jmp_(c, done);
+            lbl(c, ordinary);
+        }
+        int exact = label(c);
+        x64_cqo(c->c);
+        x64_idiv_r64(c->c, X64_RCX);
+        x64_test_r64(c->c, X64_RDX, X64_RDX);
+        jcc(c, X64_E, exact);
+        mov_rr(c, X64_RAX, X64_RDX);
+        x64_xor_r64(c->c, X64_RAX, X64_RCX);
+        int same = label(c);
+        jcc(c, X64_NS, same);
+        x64_add_r64(c->c, X64_RDX, X64_RCX);
+        lbl(c, same);
+        lbl(c, exact);
+        mov_rr(c, X64_RAX, X64_RDX);
+        lbl(c, done);
+    }
+    /* 4. save the result, recompute the address, store */
+    if (is_flt(vt)) fstore(c, toff(c, t + 2), 0);
+    else store(c, toff(c, t + 2), X64_RAX);
+    load(c, X64_RCX, toff(c, t));
+    address(c, l, s->line);
+    if (is_flt(vt)) {
+        fload(c, 0, toff(c, t + 2));
+        x64_movsd_mem_xmm(c->c, X64_RDX, 0, 0);
+    } else {
+        load(c, X64_RAX, toff(c, t + 2));
+        x64_mov_mem_r64(c->c, X64_RDX, 0, X64_RAX);
+    }
+    c->depth = t;
 }
 
 static void align_loop(C *c) {
@@ -1870,6 +2053,118 @@ static void vemit(C *c, Vec *x, int scalar, int done) {
     jmp_(c, scalar);
 }
 
+static const uint8_t AXPY_I[] = {49,192,76,99,193,73,57,200,117,119,98,1,181,64,239,201,98,226,253,72,124,193,72,131,250,8,124,101,98,225,254,72,111,38,98,177,205,64,115,244,32,98,177,205,64,114,230,32,98,179,205,64,31,204,4,197,248,152,201,117,68,98,225,254,72,111,47,98,162,221,64,40,240,98,161,213,64,212,254,98,33,253,72,111,199,98,35,213,64,37,198,24,98,147,189,64,31,201,1,197,248,152,201,117,24,98,225,254,72,127,63,72,131,199,64,72,131,198,64,72,131,192,8,72,131,234,8,235,149};
+static const uint8_t AXPY_F[] = {49,192,98,226,253,72,124,193,72,131,250,8,124,48,98,225,254,72,111,38,98,161,253,64,89,244,98,225,253,72,16,47,98,161,213,64,88,254,98,225,253,72,17,63,72,131,199,64,72,131,198,64,72,131,192,8,72,131,234,8,235,202};
+
+/* `while j < n: X[a + j] = X[a + j] + v * Y[b + j]; j = j + 1` on int lists:
+ * a vector prefix does eight at a time and stops before anything it cannot
+ * prove safe; the ordinary loop then does the rest and reports any error. */
+static bool same_node(Node *a, Node *b) {
+    if (!a || !b) return a == b;
+    if (a->kind != b->kind) return false;
+    if (a->kind == N_INT) return a->ival == b->ival;
+    if (a->kind == N_NAME) return !strcmp(a->name, b->name);
+    return a->kind == N_BINOP && a->op == b->op && same_node(a->a, b->a) && same_node(a->b, b->b);
+}
+static bool invariant(C *c, Node *n, const char *j) {
+    if (n->kind == N_INT) return true;
+    if (n->kind == N_NAME) return strcmp(n->name, j) && var(c, n->name)->t == T_INT;
+    return n->kind == N_BINOP && n->op <= 2 && invariant(c, n->a, j) && invariant(c, n->b, j);
+}
+/* `e + j`: returns e */
+static Node *offset_of(C *c, Node *n, const char *j) {
+    if (n->kind != N_INDEX || n->a->kind != N_NAME || (var(c, n->a->name)->t != T_LISTI && var(c, n->a->name)->t != T_LISTF)) return NULL;
+    Node *i = n->b;
+    static Node zero = { .kind = N_INT };
+    if (is_name(i, j)) return &zero;
+    if (i->kind != N_BINOP || i->op != 0 || !is_name(i->b, j) || !invariant(c, i->a, j)) return NULL;
+    return i->a;
+}
+static void axpy(C *c, Stmt *w) {
+    Node *t = w->expr;
+    if (t->kind != N_COMPARE || t->op != 0 || t->a->kind != N_NAME || w->nbody != 2) return;
+    const char *j = t->a->name;
+    if (var(c, j)->t != T_INT || !invariant(c, t->b, j)) return;
+    if (t->b->kind != N_NAME && t->b->kind != N_INT) return;
+    Stmt *s = w->body[0], *k = w->body[1];
+    Node inc, *step;
+    if (k->kind == S_AUGASSIGN) { inc = augmented(k); step = &inc; }
+    else if (k->kind == S_ASSIGN) step = k->expr;
+    else return;
+    if (!is_name(k->target, j) || step->kind != N_BINOP || step->op != 0 ||
+        !is_name(step->a, j) || step->b->kind != N_INT || step->b->ival != 1) return;
+    if (s->kind != S_ASSIGN || s->expr->kind != N_BINOP || s->expr->op != 0) return;
+    Node *x = s->target, *e = s->expr->a, *m = s->expr->b;
+    if (x->kind != N_INDEX || e->kind != N_INDEX || m->kind != N_BINOP || m->op != 2) return;
+    Node *v = m->a, *y = m->b;
+    if (v->kind == N_INDEX) { v = m->b; y = m->a; }
+    Node *ex = offset_of(c, x, j), *ey = offset_of(c, y, j);
+    if (!ex || !ey || v->kind != N_NAME || !strcmp(v->name, j) || !ex || !ey) return;
+    T lt = var(c, x->a->name)->t, et = lt == T_LISTF ? T_FLOAT : T_INT;
+    if (var(c, y->a->name)->t != lt || var(c, v->name)->t != et) return;
+    if (strcmp(x->a->name, e->a->name) || !same_node(x->b, e->b)) return;
+
+    Var *J = var(c, j);
+    int skip = label(c), out = label(c), ok = label(c);
+    int tmp = temp(c, 2);
+    get(c, X64_RAX, J);                                /* at least eight left? */
+    alu_i(c, A_CMP, X64_RAX, 0);
+    jcc(c, X64_L, skip);
+    alu_i(c, A_ADD, X64_RAX, 8);
+    jcc(c, X64_O, skip);
+    ev(c, ex); store(c, toff(c, tmp), X64_RAX);
+    ev(c, ey); store(c, toff(c, tmp + 1), X64_RAX);
+    for (int i = 0; i < c->cur->nv; i++) {             /* free every register */
+        Var *a = &c->cur->v[i];
+        if (a->reg < 0) continue;
+        if (is_flt(a->t)) fstore(c, a->off, a->reg); else store(c, a->off, a->reg);
+    }
+    if (t->b->kind == N_NAME) load(c, X64_RDX, var(c, t->b->name)->off);
+    else mov_i(c, X64_RDX, t->b->ival);
+    load(c, X64_RAX, J->off);
+    alu_i(c, A_ADD, X64_RAX, 8);
+    x64_cmp_r64(c->c, X64_RAX, X64_RDX);
+    jcc(c, X64_G, out);
+    opm(c, 0x2b, X64_RDX, X64_RBP, J->off);            /* rdx = count */
+    const Node *lists[2] = { x, y };
+    const int regs[2] = { X64_RDI, X64_RSI };
+    for (int i = 0; i < 2; i++) {                      /* bounds, then address */
+        load(c, X64_RAX, toff(c, tmp + i));
+        opm(c, 0x03, X64_RAX, X64_RBP, J->off);
+        jcc(c, X64_O, out);
+        load(c, X64_R8, var(c, lists[i]->a->name)->off);
+        x64_mov_r64_mem(c->c, X64_RCX, X64_R8, 8);
+        x64_cmp_r64(c->c, X64_RAX, X64_RCX);
+        jcc(c, X64_A, out);
+        x64_sub_r64(c->c, X64_RCX, X64_RAX);
+        x64_cmp_r64(c->c, X64_RDX, X64_RCX);
+        jcc(c, X64_A, out);
+        x64_mov_r64_mem(c->c, regs[i], X64_R8, 24);
+        rex(c, 1, 0, X64_RAX); x64_u8(c->c, 0xc1); rr(c, 4, X64_RAX); x64_u8(c->c, 3);
+        x64_add_r64(c->c, regs[i], X64_RAX);
+    }
+    load(c, X64_RAX, var(c, x->a->name)->off);         /* partial overlap: no */
+    opm(c, 0x3b, X64_RAX, X64_RBP, var(c, y->a->name)->off);
+    jcc(c, X64_NE, ok);
+    x64_cmp_r64(c->c, X64_RDI, X64_RSI);
+    jcc(c, X64_NE, out);
+    lbl(c, ok);
+    load(c, X64_RCX, var(c, v->name)->off);
+    const uint8_t *k_ = et == T_FLOAT ? AXPY_F : AXPY_I;
+    size_t len_ = et == T_FLOAT ? sizeof(AXPY_F) : sizeof(AXPY_I);
+    for (size_t i = 0; i < len_; i++) x64_u8(c->c, k_[i]);
+    opm(c, 0x01, X64_RAX, X64_RBP, J->off);            /* j += done */
+    x64_u8(c->c, 0xc5); x64_u8(c->c, 0xf8); x64_u8(c->c, 0x77);
+    lbl(c, out);
+    for (int i = 0; i < c->cur->nv; i++) {
+        Var *a = &c->cur->v[i];
+        if (a->reg < 0) continue;
+        if (is_flt(a->t)) fload(c, a->reg, a->off); else load(c, a->reg, a->off);
+    }
+    lbl(c, skip);
+    c->depth = tmp;
+}
+
 static void stmt(C *c, Stmt *s) {
     int base = c->depth;
     switch (s->kind) {
@@ -1887,6 +2182,23 @@ static void stmt(C *c, Stmt *s) {
             } else {
                 /* the interpreter's order: the index, then the value */
                 T vt = ty(c, s->expr);
+                Node *i = s->target->b, *e = s->expr;
+                Var *l = var(c, s->target->a->name);
+                if (small(c, i) && (vt == T_INT && small(c, e))) {
+                    into(c, X64_RCX, i);           /* index errors come first */
+                    into(c, X64_RAX, e);
+                    address(c, l, s->line);
+                    x64_mov_mem_r64(c->c, X64_RDX, 0, X64_RAX);
+                    break;
+                }
+                if (atom(c, i)) {                  /* an index that cannot fail */
+                    ev(c, e);
+                    sint(c, X64_RCX, i);
+                    address(c, l, s->line);
+                    if (is_flt(vt)) x64_movsd_mem_xmm(c->c, X64_RDX, 0, 0);
+                    else x64_mov_mem_r64(c->c, X64_RDX, 0, X64_RAX);
+                    break;
+                }
                 int t = temp(c, 2);
                 ev(c, s->target->b);
                 store(c, toff(c, t), X64_RAX);
@@ -1899,8 +2211,12 @@ static void stmt(C *c, Stmt *s) {
             }
             break;
         case S_AUGASSIGN: {
-            Node b = augmented(s);
-            assign(c, var(c, s->target->name), &b);
+            if (s->target->kind == N_NAME) {
+                Node b = augmented(s);
+                assign(c, var(c, s->target->name), &b);
+            } else if (s->target->kind == N_INDEX && s->target->a->kind == N_NAME) {
+                index_augassign(c, s);
+            } else no(c, "an augmented target");
             break;
         }
         case S_IF: {
@@ -1930,6 +2246,7 @@ static void stmt(C *c, Stmt *s) {
                 vemit(c, &x, scalar, end);
                 lbl(c, scalar);
             }
+            if (c->simd) axpy(c, s);
             jmp_(c, test);
             align_loop(c);
             lbl(c, body);
@@ -1943,29 +2260,80 @@ static void stmt(C *c, Stmt *s) {
         case S_FOR: {
             int64_t step;
             Node *r = range_call(c, s, &step);
-            int cur = temp(c, 2), stop = cur + 1;
-            if (r->nkids == 1) x64_mov_m64_imm32(c->c, X64_RBP, toff(c, cur), 0);
-            else { ev(c, r->kids[0]); store(c, toff(c, cur), X64_RAX); }
-            ev(c, r->kids[r->nkids == 1 ? 0 : 1]);
-            store(c, toff(c, stop), X64_RAX);
+            int cur = temp(c, 3), stop = cur + 1;
             int body = label(c), test = label(c), next = label(c), end = label(c);
             int ob = c->brk, oc = c->cont;
             c->brk = end; c->cont = next;
-            jmp_(c, test);
-            align_loop(c);
-            lbl(c, body);
-            load(c, X64_RAX, toff(c, cur));
-            put(c, var(c, s->target->name));
-            block(c, s->body, s->nbody);
-            lbl(c, next);
-            opm(c, 0x81, 0, X64_RBP, toff(c, cur));      /* add qword, step */
-            x64_u32(c->c, (uint32_t)(int32_t)step);
-            jcc(c, X64_O, end);
-            lbl(c, test);
-            load(c, X64_RAX, toff(c, cur));
-            opm(c, 0x3b, X64_RAX, X64_RBP, toff(c, stop));
-            jcc(c, step > 0 ? X64_L : X64_G, body);
-            lbl(c, end);
+            if (step == 0) {                          /* for x in list */
+                T et = elem(ty(c, r));
+                int list_off;
+                if (r->kind == N_NAME) {
+                    get(c, X64_RAX, var(c, r->name));   /* reg or memory */
+                    store(c, toff(c, cur), X64_RAX);     /* save to temp */
+                    list_off = toff(c, cur);
+                } else {                              /* N_LIST: build and save */
+                    int tmp = temp(c, 1);
+                    ev(c, r);
+                    store(c, toff(c, tmp), X64_RAX);
+                    list_off = toff(c, tmp);
+                }
+                /* length */
+                load(c, X64_RAX, list_off);
+                x64_mov_r64_mem(c->c, X64_RCX, X64_RAX, 8);   /* rcx = len */
+                store(c, toff(c, stop), X64_RCX);
+                mov_i(c, X64_RAX, 0);                 /* index = 0 */
+                store(c, toff(c, cur + 2), X64_RAX);
+                jmp_(c, test);
+                align_loop(c);
+                lbl(c, body);
+                load(c, X64_RDX, list_off);          /* rdx = list pointer */
+                x64_mov_r64_mem(c->c, X64_RDX, X64_RDX, 24); /* rdx = data ptr */
+                load(c, X64_RAX, toff(c, cur + 2));  /* rax = index */
+                /* lea rax, [rdx + rax*8] */
+                x64_u8(c->c, 0x48); x64_u8(c->c, 0x8d); x64_u8(c->c, 0x04); x64_u8(c->c, 0xc2);
+                if (is_flt(et)) {
+                    x64_movsd_xmm_mem(c->c, 0, X64_RAX, 0);
+                    put(c, var(c, s->target->name));
+                } else {
+                    x64_mov_r64_mem(c->c, X64_RAX, X64_RAX, 0);
+                    put(c, var(c, s->target->name));
+                }
+                block(c, s->body, s->nbody);
+                lbl(c, next);
+                load(c, X64_RAX, toff(c, cur + 2));
+                alu_i(c, A_ADD, X64_RAX, 1);
+                store(c, toff(c, cur + 2), X64_RAX);
+                lbl(c, test);
+                load(c, X64_RAX, toff(c, cur + 2));
+                load(c, X64_RCX, toff(c, stop));
+                x64_cmp_r64(c->c, X64_RAX, X64_RCX);
+                jcc(c, X64_L, body);
+                lbl(c, end);
+            } else {                                  /* for x in range(...) */
+                if (r->nkids == 1) x64_mov_m64_imm32(c->c, X64_RBP, toff(c, cur), 0);
+                else { ev(c, r->kids[0]); store(c, toff(c, cur), X64_RAX); }
+                ev(c, r->kids[r->nkids == 1 ? 0 : 1]);
+                store(c, toff(c, stop), X64_RAX);
+                int body2 = label(c), test2 = label(c), next2 = label(c), end2 = label(c);
+                int ob2 = c->brk, oc2 = c->cont;
+                c->brk = end2; c->cont = next2;
+                jmp_(c, test2);
+                align_loop(c);
+                lbl(c, body2);
+                load(c, X64_RAX, toff(c, cur));
+                put(c, var(c, s->target->name));
+                block(c, s->body, s->nbody);
+                lbl(c, next2);
+                opm(c, 0x81, 0, X64_RBP, toff(c, cur));      /* add qword, step */
+                x64_u32(c->c, (uint32_t)(int32_t)step);
+                jcc(c, X64_O, end2);
+                lbl(c, test2);
+                load(c, X64_RAX, toff(c, cur));
+                opm(c, 0x3b, X64_RAX, X64_RBP, toff(c, stop));
+                jcc(c, step > 0 ? X64_L : X64_G, body2);
+                lbl(c, end2);
+                c->brk = ob2; c->cont = oc2;
+            }
             c->brk = ob; c->cont = oc;
             break;
         }
@@ -2184,7 +2552,8 @@ static void function(C *c, Fn *f, const char *source) {
 #define SLOT 1048576u
 static const char *const STUB_SYMS[] = { "agm_rt_print", "agm_rt_str_new", "agm_rt_list_new",
     "agm_rt_list_append", "agm_release", "agm_rt_set_path", "agm_rt_exit", "agm_rt_fail_arith",
-    "agm_rt_fail_msg", "agm_rt_fail_at", "agm_rt_par_collect_fast", "agm_rt_par_run_fast" };
+    "agm_rt_fail_msg", "agm_rt_fail_at", "agm_rt_upush", "agm_rt_ubox",
+    "agm_rt_ufree", "agm_rt_wstr", "agm_rt_wint", "agm_rt_wval", "agm_rt_wsp", "agm_rt_wnl" };
 #define NSYM ((int)(sizeof(STUB_SYMS) / sizeof(STUB_SYMS[0])))
 
 /* Writes the code into a copy of the static host. 0: not possible here. */
@@ -2236,353 +2605,9 @@ static int write_static(C *c, const int *tramp, const char *out) {
     return ok;
 }
 
-/* ------------------------------------------------------- parallel rewrite
- *
- * The typed tier runs a parallel loop by lifting its body into a
- * synthetic function and handing it to the thread pool. The body becomes
- * a plain machine function -- the tier's usual register convention, with
- * the result in rax or xmm0 -- and the runner in the runtime library
- * spawns the workers and calls it through a small adapter. A loop the
- * tier cannot prove safe is left as it is; the tier then refuses it and
- * the general backend takes the program instead, so nothing is guessed.
- */
-
-static Node *fnode(NodeKind k, int line) {
-    Node *n = agmt_xmalloc(sizeof(Node));
-    memset(n, 0, sizeof(*n));
-    n->kind = k;
-    n->line = line;
-    return n;
-}
-
-static Stmt *fstmt(StmtKind k, int line) {
-    Stmt *s = agmt_xmalloc(sizeof(Stmt));
-    memset(s, 0, sizeof(*s));
-    s->kind = k;
-    s->line = line;
-    return s;
-}
-
-/* A deep copy of a statement, so the rewrite can lift a parallel loop's
- * body into a synthetic function without disturbing the original tree. */
-static Stmt *stmt_clone(Stmt *s) {
-    Stmt *n = agmt_xmalloc(sizeof(Stmt));
-    *n = *s;
-    n->name = s->name ? agmt_xstrdup(s->name) : NULL;
-    n->expr = s->expr ? agmt_node_clone(s->expr) : NULL;
-    n->expr2 = s->expr2 ? agmt_node_clone(s->expr2) : NULL;
-    n->target = s->target ? agmt_node_clone(s->target) : NULL;
-    n->params = s->params ? agmt_node_clone(s->params) : NULL;
-    n->ret_type = s->ret_type ? agmt_node_clone(s->ret_type) : NULL;
-    n->requires = s->requires ? agmt_node_clone(s->requires) : NULL;
-    n->ensures = s->ensures ? agmt_node_clone(s->ensures) : NULL;
-    n->requires_src = s->requires_src ? agmt_xstrdup(s->requires_src) : NULL;
-    n->ensures_src = s->ensures_src ? agmt_xstrdup(s->ensures_src) : NULL;
-    if (s->body) {
-        n->body = agmt_xmalloc(sizeof(Stmt *) * (size_t)(s->nbody ? s->nbody : 1));
-        for (int i = 0; i < s->nbody; i++) n->body[i] = stmt_clone(s->body[i]);
-    }
-    if (s->orelse) {
-        n->orelse = agmt_xmalloc(sizeof(Stmt *) * (size_t)(s->norelse ? s->norelse : 1));
-        for (int i = 0; i < s->norelse; i++) n->orelse[i] = stmt_clone(s->orelse[i]);
-    }
-    return n;
-}
-
-static void fadd(Node *n, Node *k) {
-    n->kids = agmt_xrealloc(n->kids, sizeof(Node *) * (size_t)(n->nkids + 1));
-    n->kids[n->nkids++] = k;
-}
-
-/* A small ordered set of name strings. The names are copied, so the set
- * stays valid even after the statements that carried them are consumed. */
-typedef struct { char **items; int n, cap; } NameSet;
-
-static void ns_add(NameSet *s, const char *name) {
-    for (int i = 0; i < s->n; i++)
-        if (strcmp(s->items[i], name) == 0) return;
-    if (s->n == s->cap) {
-        s->cap = s->cap ? s->cap * 2 : 8;
-        s->items = agmt_xrealloc(s->items, sizeof(char *) * (size_t)s->cap);
-    }
-    s->items[s->n++] = agmt_xstrdup(name);
-}
-
-static int ns_has(NameSet *s, const char *name) {
-    for (int i = 0; i < s->n; i++)
-        if (strcmp(s->items[i], name) == 0) return 1;
-    return 0;
-}
-
-static void ns_free(NameSet *s) {
-    for (int i = 0; i < s->n; i++) free(s->items[i]);
-    free(s->items);
-    s->items = NULL;
-    s->n = s->cap = 0;
-}
-
-static int is_builtin_name(const char *name) {
-    static const char *const B[] = { "print", "len", "float", "int", "sum", "range" };
-    for (int i = 0; i < 6; i++)
-        if (strcmp(name, B[i]) == 0) return 1;
-    return 0;
-}
-
-/* The name of a synthetic parallel worker. */
-static int is_synthetic_par(const char *name) {
-    size_t n = strlen(name);
-    if (n <= 9 || strncmp(name, "__agm_par", 9) != 0) return 0;
-    for (size_t i = 9; i < n; i++)
-        if (name[i] < '0' || name[i] > '9') return 0;
-    return 1;
-}
-
-/* Collects the names the module binds: the variables assigned at module
- * scope and the functions defined there. It walks control flow but never
- * a nested def, whose names belong to that function alone. */
-static void collect_module_names(Stmt **body, int n, NameSet *vars, NameSet *funcs) {
-    for (int i = 0; i < n; i++) {
-        Stmt *s = body[i];
-        if (!s) continue;
-        if (s->kind == S_DEF) { ns_add(funcs, s->name); continue; }
-        if (s->kind == S_ASSIGN && s->target && s->target->kind == N_NAME)
-            ns_add(vars, s->target->name);
-        if (s->kind == S_AUGASSIGN && s->target && s->target->kind == N_NAME)
-            ns_add(vars, s->target->name);
-        if ((s->kind == S_FOR || s->kind == S_PARFOR || s->kind == S_PARASSIGN) &&
-            s->target && s->target->kind == N_NAME)
-            ns_add(vars, s->target->name);
-        collect_module_names(s->body, s->nbody, vars, funcs);
-        collect_module_names(s->orelse, s->norelse, vars, funcs);
-    }
-}
-
-static void name_refs(Node *n, NameSet *s, const char *loopvar) {
-    if (!n) return;
-    if (n->kind == N_NAME) {
-        if (strcmp(n->name, loopvar) != 0) ns_add(s, n->name);
-        return;
-    }
-    name_refs(n->a, s, loopvar);
-    name_refs(n->b, s, loopvar);
-    name_refs(n->c, s, loopvar);
-    for (int i = 0; i < n->nkids; i++) name_refs(n->kids[i], s, loopvar);
-}
-
-static void body_names(Stmt **body, int n, NameSet *s, const char *loopvar) {
-    for (int i = 0; i < n; i++) {
-        Stmt *st = body[i];
-        if (!st || st->kind == S_DEF) continue;
-        name_refs(st->expr, s, loopvar);
-        name_refs(st->expr2, s, loopvar);
-        name_refs(st->target, s, loopvar);
-        body_names(st->body, st->nbody, s, loopvar);
-        body_names(st->orelse, st->norelse, s, loopvar);
-    }
-}
-
-static int has_break_continue(Stmt **body, int n) {
-    for (int i = 0; i < n; i++) {
-        Stmt *s = body[i];
-        if (!s) continue;
-        if (s->kind == S_BREAK || s->kind == S_CONTINUE) return 1;
-        if (has_break_continue(s->body, s->nbody)) return 1;
-        if (has_break_continue(s->orelse, s->norelse)) return 1;
-    }
-    return 0;
-}
-
-/* Reads the bounds of a `range(...)` the runner can walk (a step of one).
- * Writes the start and the count as expressions; returns 0 when the range
- * is not one the parallel runner handles. */
-static int par_range(Node *r, Node **start, Node **count) {
-    if (!r || r->kind != N_CALL || !r->a || r->a->kind != N_NAME ||
-        strcmp(r->a->name, "range") || r->nkids < 1 || r->nkids > 3)
-        return 0;
-    if (r->nkids == 3) {
-        Node *k = r->kids[2];
-        int64_t step = (k->kind == N_INT) ? k->ival :
-            (k->kind == N_UNOP && k->op == 0 && k->a->kind == N_INT ? -k->a->ival : 0);
-        if (step != 1) return 0;
-    }
-    if (r->nkids == 1) {
-        Node *z = fnode(N_INT, r->line); z->ival = 0;
-        *start = z;
-        *count = agmt_node_clone(r->kids[0]);
-        return 1;
-    }
-    Node *a = agmt_node_clone(r->kids[0]);
-    Node *b = agmt_node_clone(r->kids[1]);
-    Node *diff = fnode(N_BINOP, r->line);
-    diff->op = 1;                       /* subtraction */
-    diff->a = b;
-    diff->b = agmt_node_clone(r->kids[0]);
-    *start = a;
-    *count = diff;
-    return 1;
-}
-
-/* Rewrites one eligible parallel loop into a synthetic function and the
- * call that runs it. Returns 1 when it rewrote the loop, 0 when the loop
- * is left alone (the tier will refuse it and the general backend takes it).
- * The replacement call is written to *out. */
-static int rewrite_one_par(Stmt *s, NameSet *vars, NameSet *funcs,
-                           Stmt ***defs, int *ndef, int *cdef, int parno,
-                           Stmt **out) {
-    if (s->kind != S_PARFOR && s->kind != S_PARASSIGN) return 0;
-    if (!s->target || s->target->kind != N_NAME) return 0;
-    const char *loopvar = s->target->name;
-
-    Node *start, *count;
-    if (!par_range(s->expr, &start, &count)) return 0;
-    if (has_break_continue(s->body, s->nbody)) return 0;
-    if (s->kind == S_PARASSIGN) {
-        if (s->nbody <= 0) return 0;
-        Stmt *last = s->body[s->nbody - 1];
-        if (!last || last->kind != S_EXPR) return 0;
-    }
-
-    NameSet used = {0};
-    body_names(s->body, s->nbody, &used, loopvar);
-
-    /* every name the body uses is the loop variable, a module variable,
-     * a function of the program, or a builtin; the module variables become
-     * the captured parameters of the worker */
-    NameSet caps = {0};
-    for (int i = 0; i < used.n; i++) {
-        const char *nm = used.items[i];
-        if (is_builtin_name(nm) || ns_has(funcs, nm)) continue;
-        if (!ns_has(vars, nm)) return 0;          /* not capturable */
-        ns_add(&caps, nm);
-    }
-    if (caps.n > 5) return 0;                     /* the runner takes six args */
-
-    char name[32];
-    snprintf(name, sizeof(name), "__agm_par%d", parno);
-
-    /* the synthetic body: def __agm_parN(loopvar, caps...): <body> */
-    Stmt *def = fstmt(S_DEF, s->line);
-    def->name = agmt_xstrdup(name);
-    Node *params = fnode(N_LIST, s->line);
-    Node *entry = fnode(N_TUPLE, s->line);
-    Node *pn = fnode(N_NAME, s->line); pn->name = agmt_xstrdup(loopvar);
-    fadd(entry, pn);
-    fadd(entry, fnode(N_NONE, s->line));
-    fadd(entry, fnode(N_NONE, s->line));
-    fadd(params, entry);
-    for (int i = 0; i < caps.n; i++) {
-        Node *e = fnode(N_TUPLE, s->line);
-        Node *q = fnode(N_NAME, s->line); q->name = agmt_xstrdup(caps.items[i]);
-        fadd(e, q);
-        fadd(e, fnode(N_NONE, s->line));
-        fadd(e, fnode(N_NONE, s->line));
-        fadd(params, e);
-    }
-    def->params = params;
-    def->body = s->body;
-    def->nbody = s->nbody;
-    s->body = NULL;
-    s->nbody = 0;
-    if (s->kind == S_PARASSIGN) {
-        Stmt *last = def->body[def->nbody - 1];
-        if (last && last->kind == S_EXPR) last->kind = S_RETURN;
-    }
-    *defs = agmt_xrealloc(*defs, sizeof(Stmt *) * (size_t)(*cdef + 1));
-    (*defs)[(*cdef)++] = def;
-    *ndef = *cdef;
-
-    /* the call: results = __agm_par_collect(__agm_parN, start, count, caps)
-     * or __agm_par_run(__agm_parN, start, count, caps) */
-    bool collect = (s->kind == S_PARASSIGN);
-    Stmt *call = fstmt(collect ? S_ASSIGN : S_EXPR, s->line);
-    Node *callee = fnode(N_CALL, s->line);
-    Node *fref = fnode(N_NAME, s->line);
-    fref->name = agmt_xstrdup(collect ? "__agm_par_collect" : "__agm_par_run");
-    callee->a = fref;
-    Node *wref = fnode(N_NAME, s->line); wref->name = agmt_xstrdup(name);
-    fadd(callee, wref);
-    fadd(callee, start);
-    fadd(callee, count);
-    for (int i = 0; i < caps.n; i++) {
-        Node *r = fnode(N_NAME, s->line); r->name = agmt_xstrdup(caps.items[i]);
-        fadd(callee, r);
-    }
-    if (collect) {
-        call->target = fnode(N_NAME, s->line);
-        call->target->name = agmt_xstrdup(s->name);
-        call->expr = callee;
-    } else {
-        call->expr = callee;
-    }
-    *out = call;
-
-    ns_free(&used);
-    ns_free(&caps);
-    return 1;
-}
-
-static void rewrite_par_body(Stmt **body, int n, NameSet *vars, NameSet *funcs,
-                             Stmt ***defs, int *ndef, int *cdef, int *parno) {
-    for (int i = 0; i < n; i++) {
-        Stmt *s = body[i];
-        if (!s || s->kind == S_DEF) continue;
-        if (s->kind == S_PARFOR || s->kind == S_PARASSIGN) {
-            Stmt *repl = NULL;
-            if (rewrite_one_par(s, vars, funcs, defs, ndef, cdef, *parno, &repl)) {
-                (*parno)++;
-                agmt_stmt_free(s);          /* the loop is consumed by the rewrite */
-                body[i] = repl;
-                continue;
-            }
-        }
-        rewrite_par_body(s->body, s->nbody, vars, funcs, defs, ndef, cdef, parno);
-        rewrite_par_body(s->orelse, s->norelse, vars, funcs, defs, ndef, cdef, parno);
-    }
-}
-
-static void rewrite_fast_parallel(Program *prog) {
-    NameSet vars = {0}, funcs = {0};
-    collect_module_names(prog->stmts, prog->nstmts, &vars, &funcs);
-    Stmt **defs = NULL;
-    int ndef = 0, cdef = 0, parno = 0;
-    rewrite_par_body(prog->stmts, prog->nstmts, &vars, &funcs,
-                     &defs, &ndef, &cdef, &parno);
-    if (ndef) {
-        prog->stmts = agmt_xrealloc(prog->stmts,
-            sizeof(Stmt *) * (size_t)(prog->nstmts + ndef));
-        for (int i = 0; i < ndef; i++) prog->stmts[prog->nstmts++] = defs[i];
-        free(defs);
-    }
-    ns_free(&vars);
-    ns_free(&funcs);
-}
-
-/* True when the program has a parallel loop anywhere in its tree. */
-static int has_parallel(Stmt **body, int n) {
-    for (int i = 0; i < n; i++) {
-        Stmt *s = body[i];
-        if (!s) continue;
-        if (s->kind == S_PARFOR || s->kind == S_PARASSIGN) return 1;
-        if (has_parallel(s->body, s->nbody)) return 1;
-        if (has_parallel(s->orelse, s->norelse)) return 1;
-    }
-    return 0;
-}
-
-/* A deep copy of the whole statement list. The rewrite lifts a parallel
- * loop's body into a synthetic function and consumes the loop, so it runs
- * on a copy: if the tier then refuses the program, the original tree is
- * still whole for the general backend to take. */
-static Stmt **clone_stmts(Stmt **body, int n) {
-    Stmt **out = agmt_xmalloc(sizeof(Stmt *) * (size_t)(n ? n : 1));
-    for (int i = 0; i < n; i++) out[i] = stmt_clone(body[i]);
-    return out;
-}
-
 /* ------------------------------------------------------------------ driver */
 
 static void analyse(C *c, Program *prog) {
-    rewrite_fast_parallel(prog);
     Fn *m = &c->fn[0];
     m->name = "";
     m->body = prog->stmts;
@@ -2622,14 +2647,6 @@ static void analyse(C *c, Program *prog) {
             no(c, "a call before a definition");
     for (int i = 1; i < c->nf; i++) c->fn[i].live = 0;
     reach_stmts(c, m->body, m->nbody);
-    /* a synthetic parallel worker is reached through the runner, not a
-     * direct call, so reachability never marks it; mark it and walk its
-     * body so the functions it calls are reached too */
-    for (int i = 1; i < c->nf; i++)
-        if (is_synthetic_par(c->fn[i].name)) {
-            c->fn[i].live = 1;
-            reach_stmts(c, c->fn[i].body, c->fn[i].nbody);
-        }
 
     do {
         c->changed = 0;
@@ -2645,8 +2662,7 @@ static void analyse(C *c, Program *prog) {
         if (!f->live) continue;
         c->cur = f;
         for (int k = 0; k < f->nv; k++)
-            if (f->v[k].t == T_BOT || f->v[k].t == T_VOID)
-                no(c, "a type that stayed unknown");
+            if (f->v[k].t == T_BOT || f->v[k].t == T_VOID) no(c, "a type that stayed unknown");
         uint64_t have = f->nparams ? (1ULL << f->nparams) - 1 : 0;
         bool falls = da(c, f->body, f->nbody, &have);
         if (f->def) {
@@ -2671,17 +2687,6 @@ int agmt_native_fast(Program *prog, const char *out_path, char *err, size_t errl
     if (!c) return 0;
     c->c = x64_new();
     int result = 0;
-    /* The parallel rewrite consumes the loops it lifts, so it runs on a
-     * copy of the tree. If the tier then refuses the program, the original
-     * is put back whole for the general backend to take. */
-    Stmt **saved = NULL;
-    int saved_n = 0, bailed = 0;
-    if (has_parallel(prog->stmts, prog->nstmts)) {
-        saved = prog->stmts;
-        saved_n = prog->nstmts;
-        prog->stmts = clone_stmts(saved, saved_n);
-        prog->nstmts = saved_n;
-    }
     if (setjmp(c->bail) == 0) {
         analyse(c, prog);
         c->simd = !getenv("AGMT_NO_SIMD") && __builtin_cpu_supports("avx512f") &&
@@ -2715,25 +2720,10 @@ int agmt_native_fast(Program *prog, const char *out_path, char *err, size_t errl
         int entry = x64_label_offset(c->c, c->fn[0].label);
         result = elf_write_executable(out_path, c->c, NULL, 0, 0, (size_t)entry,
                                       &ep, err, errlen) ? 1 : -1;
-    } else {
-        bailed = 1;
-        if (getenv("AGMT_DUMP_TYPES"))
-            fprintf(stderr, "typed tier refused: %s\n", c->why);
-    }
-    if (bailed && saved) {
-        for (int i = 0; i < prog->nstmts; i++) agmt_stmt_free(prog->stmts[i]);
-        free(prog->stmts);
-        prog->stmts = saved;
-        prog->nstmts = saved_n;
+    } else if (getenv("AGMT_DUMP_TYPES")) {
+        fprintf(stderr, "typed tier refused: %s\n", c->why);
     }
 out:
-    /* On success the caller frees the rewritten copy that is now
-     * prog->stmts; the original tree it replaced is put back only on a
-     * refusal, so it is released here when the tier took the program. */
-    if (!bailed && saved) {
-        for (int i = 0; i < saved_n; i++) agmt_stmt_free(saved[i]);
-        free(saved);
-    }
     for (int i = 0; i < c->nd; i++) free((void *)c->data[i].bytes);
     x64_free(c->c);
     free(c);
