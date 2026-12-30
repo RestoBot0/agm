@@ -22,8 +22,10 @@ def build_aot(name):
     src = os.path.join(PROGRAMS, name + ".agmt")
     out = os.path.join(BUILD, name + ".agmt.bin")
     os.makedirs(BUILD, exist_ok=True)
-    subprocess.run([BIN, "build", src, "-o", out], check=True,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    r = subprocess.run([BIN, "build", src, "-o", out],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    if r.returncode != 0:
+        return None
     return out
 
 
@@ -49,7 +51,11 @@ def measure(name, cmd):
 
 
 for name in NAMES:
-    aot = build_aot(name)
     bt, ba = measure(name, [BIN, "run", os.path.join(PROGRAMS, name + ".agmt")])
+    aot = build_aot(name)
+    if aot is None:
+        print("%-16s bytecode=%.4fs  native=N/A (no native backend)  ans=%s"
+              % (name, bt, ba))
+        continue
     nt, na = measure(name, [aot])
     print("%-16s bytecode=%.4fs  native=%.4fs  ans=%s" % (name, bt, nt, na))

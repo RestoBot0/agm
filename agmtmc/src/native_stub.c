@@ -16,8 +16,9 @@ extern void agm_code(void);
 void (*const agm_tab[])(void) __attribute__((section(".agmtab"), used)) = {
     F(agm_rt_print), F(agm_rt_str_new), F(agm_rt_list_new), F(agm_rt_list_append),
     F(agm_release), F(agm_rt_set_path), F(agm_rt_exit), F(agm_rt_fail_arith),
-    F(agm_rt_fail_msg), F(agm_rt_fail_at), F(agm_rt_par_collect_fast),
-    F(agm_rt_par_run_fast)
+    F(agm_rt_fail_msg), F(agm_rt_fail_at), F(agm_rt_upush), F(agm_rt_ubox),
+    F(agm_rt_ufree), F(agm_rt_wstr), F(agm_rt_wint), F(agm_rt_wval),
+    F(agm_rt_wsp), F(agm_rt_wnl)
 };
 
 int main(void) {

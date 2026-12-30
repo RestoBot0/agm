@@ -11,7 +11,7 @@ runs, measured on the machine described below.
 | Platform | Linux-6.1.158+-x86_64-with-glibc2.36 |
 | Processors | 2 |
 | Memory | 3.8 GiB |
-| Load average at the start | 0.13 |
+| Load average at the start | 0.45 |
 | Compiler | cc (Debian 12.2.0-14+deb12u1) 12.2.0 |
 
 ## mandelbrot
@@ -20,11 +20,11 @@ Answer: `345336`
 
 | Language | Time | Relative |
 |---|---:|---:|
-| AGMtMC (bytecode) | 0.1630 s | 1.00x |
-| AGMtMC (native) | 0.0019 s | 0.01x |
-| Python 3 | 0.0785 s | 0.48x |
-| Node.js | 0.0454 s | 0.28x |
-| C (gcc -O2) | 0.0030 s | 0.02x |
+| AGMtMC (bytecode) | 0.1075 s | 1.00x |
+| AGMtMC (native) | 0.0015 s | 0.01x |
+| Python 3 | 0.0454 s | 0.42x |
+| Node.js | 0.0262 s | 0.24x |
+| C (gcc -O2) | 0.0020 s | 0.02x |
 
 ## fib
 
@@ -32,11 +32,11 @@ Answer: `75025`
 
 | Language | Time | Relative |
 |---|---:|---:|
-| AGMtMC (bytecode) | 0.0526 s | 1.00x |
-| AGMtMC (native) | 0.0011 s | 0.02x |
-| Python 3 | 0.0260 s | 0.49x |
-| Node.js | 0.0470 s | 0.89x |
-| C (gcc -O2) | 0.0017 s | 0.03x |
+| AGMtMC (bytecode) | 0.0351 s | 1.00x |
+| AGMtMC (native) | 0.0010 s | 0.03x |
+| Python 3 | 0.0177 s | 0.50x |
+| Node.js | 0.0248 s | 0.71x |
+| C (gcc -O2) | 0.0011 s | 0.03x |
 
 ## fir
 
@@ -44,15 +44,15 @@ Answer: `15583.625`
 
 | Language | Time | Relative |
 |---|---:|---:|
-| AGMtMC (bytecode) | 0.0087 s | 1.00x |
-| AGMtMC (native) | 0.0019 s | 0.22x |
-| Python 3 | 0.0191 s | 2.19x |
-| Node.js | 0.0479 s | 5.50x |
-| C (gcc -O2) | 0.0018 s | 0.21x |
+| AGMtMC (bytecode) | 0.0054 s | 1.00x |
+| AGMtMC (native) | 0.0009 s | 0.17x |
+| Python 3 | 0.0103 s | 1.91x |
+| Node.js | 0.0273 s | 5.02x |
+| C (gcc -O2) | 0.0013 s | 0.24x |
 
 ## The machine
 
-The bytecode machine executes about **139 million instructions
+The bytecode machine executes about **150 million instructions
 per second** on this host. Every other number in this file
 is a consequence of that rate.
 
@@ -66,10 +66,10 @@ threads. They print the same answer (they agree).
 
 | Form | Time |
 |---|---:|
-| serial | 0.1948 s |
-| `parallel for` | 0.1163 s |
+| serial | 0.1590 s |
+| `parallel for` | 0.0911 s |
 
-Speed-up: 1.68x on 2 processors.
+Speed-up: 1.74x on 2 processors.
 
 ## Notes
 

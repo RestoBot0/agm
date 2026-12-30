@@ -23,24 +23,6 @@ typedef struct {
     uint64_t t;   /* the tag */
 } AgmRaw;
 
-/* The arguments of a parallel loop in the typed (fast) tier.
- *
- * The fast tier compiles the body of a parallel loop into a plain machine
- * function -- integer and pointer arguments in the usual registers, the
- * result in rax (integer) or xmm0 (float) -- rather than the value ABI the
- * interpreter uses. This struct is the bridge: the generated code fills it
- * in on its stack and hands its address to the runner, which spawns the
- * worker threads and calls the function through a small adapter that packs
- * the result back into an AgmRaw. */
-typedef struct {
-    void *fn;       /* the worker's code address */
-    int   tag;      /* NT_INT or NT_FLOAT: how the worker returns its value */
-    long  start;    /* the first item of the loop */
-    long  n;        /* the number of items */
-    int   ncap;     /* the number of captured values */
-    AgmRaw caps[1]; /* the captured values, in order (a flexible array) */
-} AgmParFastArgs;
-
 /* The layout of a list.
  *
  * The native backend reads the item of a list itself when it knows
@@ -127,6 +109,14 @@ AgmRaw agm_rt_isinstance(AgmRaw a, AgmRaw b);
 
 /* ------------------------------------------------------------ containers */
 AgmRaw agm_rt_list_new(void);
+void agm_rt_upush(void *list, uint64_t bits);
+AgmRaw agm_rt_ubox(void *list, int64_t is_float);
+void agm_rt_ufree(void *list);
+void agm_rt_wstr(const char *s);
+void agm_rt_wint(int64_t v);
+void agm_rt_wval(uint64_t bits, int64_t tag);
+void agm_rt_wsp(void);
+void agm_rt_wnl(void);
 AgmRaw agm_rt_list_append(AgmRaw list, AgmRaw item);
 AgmRaw agm_rt_index(AgmRaw obj, AgmRaw idx);
 AgmRaw agm_rt_setindex(AgmRaw obj, AgmRaw idx, AgmRaw val);

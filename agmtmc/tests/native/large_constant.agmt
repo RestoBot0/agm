@@ -1,0 +1,6 @@
+def main():
+    x = 5
+    print(x * 3 % 2147483648)
+    print(x * x + 4294967296)
+    print(x * 3 < 2147483648)
+main()
