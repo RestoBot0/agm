@@ -166,10 +166,27 @@ void agmt_module_free(AgmModule *m) {
     for (int i = 0; i < m->n; i++) {
         free((char *)m->entries[i].name);
         if (m->entries[i].is_const) agm_release(m->entries[i].value);
+        else if (m->entries[i].fn == NULL &&
+                 (m->entries[i].value.t == AGM_FUNC || m->entries[i].value.t == AGM_NFUNC))
+            agm_release(m->entries[i].value);
     }
     free(m->entries);
     free(m->name);
     free(m);
+}
+
+void agmt_module_add_func(AgmModule *m, const char *name, AgmValue fnval) {
+    if (fnval.t != AGM_FUNC && fnval.t != AGM_NFUNC) return;
+    if (m->n == m->cap) {
+        m->cap = m->cap ? m->cap * 2 : 16;
+        m->entries = agmt_xrealloc(m->entries, sizeof(AgmNativeEntry) * (size_t)m->cap);
+    }
+    m->entries[m->n].name = agmt_xstrdup(name);
+    m->entries[m->n].fn = NULL;
+    m->entries[m->n].is_const = false;
+    m->entries[m->n].value = fnval;
+    agm_retain(fnval);
+    m->n++;
 }
 
 void agmt_module_add(AgmModule *m, const char *name, AgmNativeFn fn) {
@@ -783,6 +800,10 @@ static AgmModule *build_agm_module(void) {
     agmt_module_add(m, "pack", agm_agm_pack);
     agmt_module_add(m, "unpack", agm_agm_unpack);
     agmt_module_add(m, "stats", agm_agm_stats);
+    /* the foreign-call redirect surface */
+    agmt_module_add(m, "module", agm_module_new_fn);
+    agmt_module_add(m, "module_add", agm_module_add_fn);
+    agmt_module_add(m, "redirect", agm_redirect_fn);
     return m;
 }
 
@@ -790,8 +811,39 @@ static AgmModule *build_agm_module(void) {
 static AgmModule *g_builtin_modules[4];
 static const char *g_builtin_names[4] = {"math", "time", "rand", "agm"};
 
+/* The foreign-call redirect registry. A foreign module name -- the name
+ * a library imports for its compiled acceleration backend -- maps to the
+ * AGM module that implements it. An `import` of a registered name
+ * resolves to the AGM module, so the call runs as AGM. */
+static AgmModule **g_redirects = NULL;
+static const char **g_redirect_names = NULL;
+static int g_nredirects = 0, g_credirects = 0;
+
+void agmt_redirect_module(const char *foreign, AgmModule *m) {
+    if (!foreign || !m) return;
+    for (int i = 0; i < g_nredirects; i++) {
+        if (strcmp(g_redirect_names[i], foreign) == 0) {
+            g_redirects[i] = m;
+            return;
+        }
+    }
+    if (g_nredirects == g_credirects) {
+        g_credirects = g_credirects ? g_credirects * 2 : 8;
+        g_redirects = agmt_xrealloc(g_redirects, sizeof(AgmModule *) * (size_t)g_credirects);
+        g_redirect_names = agmt_xrealloc(g_redirect_names, sizeof(char *) * (size_t)g_credirects);
+    }
+    g_redirect_names[g_nredirects] = agmt_xstrdup(foreign);
+    g_redirects[g_nredirects] = m;
+    g_nredirects++;
+}
+
 AgmModule *agmt_builtin_module(const char *name) {
     if (!name) return NULL;
+    /* A redirected foreign module wins: the library's import of its
+     * acceleration backend resolves to the AGM implementation. */
+    for (int i = 0; i < g_nredirects; i++) {
+        if (strcmp(g_redirect_names[i], name) == 0) return g_redirects[i];
+    }
     for (int i = 0; i < 4; i++) {
         if (strcmp(name, g_builtin_names[i]) != 0) continue;
         if (!g_builtin_modules[i]) {
@@ -799,7 +851,7 @@ AgmModule *agmt_builtin_module(const char *name) {
                 case 0: g_builtin_modules[i] = build_math_module(); break;
                 case 1: g_builtin_modules[i] = build_time_module(); break;
                 case 2: g_builtin_modules[i] = build_rand_module(); break;
-                default: g_builtin_modules[i] = build_agm_module(); break;
+                case 3: g_builtin_modules[i] = build_agm_module(); break;
             }
         }
         return g_builtin_modules[i];
@@ -823,6 +875,13 @@ bool agmt_get_attr(AgmCtx *ctx, AgmValue obj, const char *name, AgmValue *out) {
         for (int i = 0; i < obj.u.mod->n; i++) {
             if (strcmp(obj.u.mod->entries[i].name, name) == 0) {
                 if (obj.u.mod->entries[i].is_const) {
+                    *out = obj.u.mod->entries[i].value;
+                    agm_retain(*out);
+                    return true;
+                }
+                if (obj.u.mod->entries[i].fn == NULL) {
+                    /* an AGM-implemented member: the value is the AGM
+                     * function itself, so the call runs as AGM */
                     *out = obj.u.mod->entries[i].value;
                     agm_retain(*out);
                     return true;

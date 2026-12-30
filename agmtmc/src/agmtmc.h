@@ -482,16 +482,29 @@ AgmValue agm_builtin_repr(AgmCtx *ctx, AgmValue *args, int n);
 
 typedef struct {
     const char *name;
-    AgmNativeFn fn;    /* NULL for constant entries */
-    bool is_const;
-    AgmValue value;    /* constant payload for is_const entries */
+    AgmNativeFn fn;       /* the C native fn, or NULL */
+    bool is_const;        /* true: value is a constant */
+    AgmValue value;       /* the constant, or the AGM function for an AGM entry */
 } AgmNativeEntry;
 
 AgmModule *agmt_module_new(const char *name);
 void agmt_module_free(AgmModule *m);
 void agmt_module_add(AgmModule *m, const char *name, AgmNativeFn fn);
 void agmt_module_add_const(AgmModule *m, const char *name, AgmValue value);
+/* Adds an AGM function value (a `def` of the program) as a member. The
+ * member runs as AGM -- the native tier compiles it to machine code --
+ * which is what makes a redirected foreign call execute as AGM. */
+void agmt_module_add_func(AgmModule *m, const char *name, AgmValue fnval);
 AgmValue agmt_module_value(AgmModule *m);
+
+/* The foreign-call redirect. A library reaches its compiled acceleration
+ * backend (C, C++, CUDA) by importing a module and calling its members.
+ * A foreign module name registered here maps to the AGM module that
+ * implements it, so the `import` of that name resolves to the AGM module
+ * and the call runs as AGM instead of leaving the language. The
+ * mechanism is general: any foreign call a library makes can be
+ * redirected to an AGM implementation the caller provides. */
+void agmt_redirect_module(const char *foreign, AgmModule *m);
 
 /* --------------------------------------------------------- builtin table */
 typedef struct {
@@ -529,6 +542,15 @@ AgmValue agm_agm_grad(AgmCtx *ctx, AgmValue *args, int n);
 AgmValue agm_agm_pack(AgmCtx *ctx, AgmValue *args, int n);
 AgmValue agm_agm_unpack(AgmCtx *ctx, AgmValue *args, int n);
 AgmValue agm_agm_stats(AgmCtx *ctx, AgmValue *args, int n);
+
+/* The foreign-call redirect: the surface a library uses to replace its
+ * compiled acceleration backend with AGM implementations. A library's
+ * Python control flow runs unchanged as AGM; only its calls into the
+ * foreign backend are redirected to AGM `def` functions it registers
+ * here, so no C/CUDA code is involved. */
+AgmValue agm_module_new_fn(AgmCtx *ctx, AgmValue *args, int n);
+AgmValue agm_module_add_fn(AgmCtx *ctx, AgmValue *args, int n);
+AgmValue agm_redirect_fn(AgmCtx *ctx, AgmValue *args, int n);
 
 /* Pillar IV: reversible integer wavelet + adaptive range coder */
 AgmValue agm_wave_pack_i64(const int64_t *vals, size_t n, size_t *out_len);
